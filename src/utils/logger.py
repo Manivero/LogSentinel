@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rich.console import Console
 from rich.logging import RichHandler
 
 _CONFIGURED = False
@@ -66,7 +67,11 @@ def configure_logging(
         # "could not parse line: <raw_line>"); disabling Rich markup parsing
         # prevents that content from being interpreted as formatting/escape
         # directives when rendered to the terminal.
+        # Diagnostics go to stderr (as the JSON handler already does) so they
+        # never interleave with report output on stdout when it is piped or
+        # redirected.
         console_handler = RichHandler(
+            console=Console(stderr=True),
             rich_tracebacks=True,
             show_time=True,
             show_path=False,

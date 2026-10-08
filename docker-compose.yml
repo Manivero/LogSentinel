@@ -1,0 +1,64 @@
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-log-analyzer-ollama
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "11434:11434"
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    # Uncomment to enable GPU acceleration on a host with an NVIDIA GPU
+    # and the NVIDIA Container Toolkit installed:
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+
+  analyzer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ai-log-analyzer
+    depends_on:
+      ollama:
+        condition: service_healthy
+    # Compose reads ./.env automatically and substitutes ${VAR:-default}
+    # below, so copying .env.example to .env and editing it takes effect
+    # (a plain `environment:` entry would ignore .env entirely).
+    environment:
+      AI_LOG_ANALYZER_OLLAMA_HOST: "${AI_LOG_ANALYZER_OLLAMA_HOST:-http://ollama:11434}"
+      AI_LOG_ANALYZER_OLLAMA_EMBEDDING_MODEL: "${AI_LOG_ANALYZER_OLLAMA_EMBEDDING_MODEL:-nomic-embed-text}"
+      AI_LOG_ANALYZER_LOG_LEVEL: "${AI_LOG_ANALYZER_LOG_LEVEL:-INFO}"
+      AI_LOG_ANALYZER_CACHE_ENABLED: "${AI_LOG_ANALYZER_CACHE_ENABLED:-true}"
+      AI_LOG_ANALYZER_CACHE_TTL_SECONDS: "${AI_LOG_ANALYZER_CACHE_TTL_SECONDS:-86400}"
+      AI_LOG_ANALYZER_MAX_FILE_SIZE_MB: "${AI_LOG_ANALYZER_MAX_FILE_SIZE_MB:-100}"
+      AI_LOG_ANALYZER_KNOWLEDGE_ENABLED: "${AI_LOG_ANALYZER_KNOWLEDGE_ENABLED:-false}"
+      AI_LOG_ANALYZER_KNOWLEDGE_DIR: "${AI_LOG_ANALYZER_KNOWLEDGE_DIR:-/knowledge_data}"
+      AI_LOG_ANALYZER_PROMPT_VERSION: "${AI_LOG_ANALYZER_PROMPT_VERSION:-v1}"
+    volumes:
+      # Point this at the directory containing the logs you want to
+      # analyze on the host; the container only ever reads from it.
+      - ./logs:/logs:ro
+      - ./reports:/reports
+      - ai_log_analyzer_cache:/home/analyzer/.ai-log-analyzer/cache
+      - ai_log_analyzer_knowledge_index:/home/analyzer/.ai-log-analyzer/knowledge_index
+      - ./knowledge_data:/knowledge_data:ro
+    # Example (run from the host):
+    #   docker compose run --rm analyzer analyze /logs/auth.log \
+    #       --output /reports/report --format json,md
+    # `docker compose up` alone just prints --help and exits, since
+    # `analyze` needs specific file arguments supplied at run time.
+
+volumes:
+  ollama_models:
+  ai_log_analyzer_cache:
+  ai_log_analyzer_knowledge_index:

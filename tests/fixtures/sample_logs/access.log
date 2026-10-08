@@ -1,0 +1,5 @@
+203.0.113.5 - - [24/Jul/2026:03:30:01 +0000] "GET /wp-login.php HTTP/1.1" 404 512 "-" "Mozilla/5.0 (compatible; sqlmap/1.7)"
+203.0.113.5 - - [24/Jul/2026:03:30:02 +0000] "GET /admin/config.php HTTP/1.1" 404 512 "-" "Mozilla/5.0 (compatible; sqlmap/1.7)"
+198.51.100.20 - deploy [24/Jul/2026:03:31:10 +0000] "GET /dashboard HTTP/1.1" 200 4521 "https://example.com/login" "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
+203.0.113.5 - - [24/Jul/2026:03:30:05 +0000] "POST /login HTTP/1.1" 401 128 "-" "python-requests/2.31.0"
+203.0.113.5 - - [24/Jul/2026:03:30:06 +0000] "GET /../../etc/passwd HTTP/1.1" 400 0 "-" "python-requests/2.31.0"

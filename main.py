@@ -61,12 +61,15 @@ from src.ollama import health as ollama_health
 from src.ollama import manager as ollama_manager
 from src.ollama.client import OllamaClient
 from src.parsing.factory import ParserFactory
+from src.parsing.registry import default_registry
 from src.reporting import csv_report, html_report, json_report, markdown, terminal
 from src.utils.concurrency import bounded_gather
 from src.utils.logger import configure_logging, get_logger
+from src.utils.security import strip_control_characters, terminal_safe
 from src.utils.validators import validate_export_formats
 
 REPO_ROOT = Path(__file__).resolve().parent
+_VALID_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 app = typer.Typer(
     name="ai-log-analyzer",
@@ -105,7 +108,7 @@ def _run_async(coro: Coroutine[Any, Any, None]) -> None:
     try:
         asyncio.run(coro)
     except AILogAnalyzerError as exc:
-        error_console.print(f"[bold red]Error:[/bold red] {exc}")
+        error_console.print(f"[bold red]Error:[/bold red] {terminal_safe(str(exc))}")
         raise typer.Exit(code=1) from exc
     except KeyboardInterrupt:
         error_console.print("\n[yellow]Interrupted.[/yellow]")
@@ -119,16 +122,35 @@ def main_callback(
         Path | None, typer.Option("--config", help="Path to a custom YAML config file.")
     ] = None,
     log_level: Annotated[
-        str, typer.Option("--log-level", help="Application log level.")
-    ] = "WARNING",
+        str | None,
+        typer.Option(
+            "--log-level",
+            help="Application log level for this run (overrides logging.level in config).",
+        ),
+    ] = None,
 ) -> None:
     """AI Log Analyzer: a fully local, offline, AI-powered security log analyzer."""
-    configure_logging(log_level)
+    # Config is loaded first so logging can honor logging.level, json_logs
+    # and log_file. Config errors are reported through the Rich error
+    # console rather than the logger, so logging need not exist yet.
     try:
         cfg = load_config(config_path)
     except AILogAnalyzerError as exc:
-        error_console.print(f"[bold red]Configuration error:[/bold red] {exc}")
+        error_console.print(f"[bold red]Configuration error:[/bold red] {terminal_safe(str(exc))}")
         raise typer.Exit(code=1) from exc
+
+    effective_level = (log_level or cfg.logging.level).strip().upper()
+    if effective_level not in _VALID_LOG_LEVELS:
+        error_console.print(
+            f"[bold red]Invalid --log-level '{terminal_safe(str(log_level))}'.[/bold red] "
+            f"Valid levels: {', '.join(_VALID_LOG_LEVELS)}"
+        )
+        raise typer.Exit(code=2)
+    configure_logging(
+        effective_level,
+        json_logs=cfg.logging.json_logs,
+        log_file=cfg.logging.log_file,
+    )
     ctx.obj = CLIState(config=cfg)
 
 
@@ -154,18 +176,27 @@ def _expand_paths(paths: list[Path]) -> list[Path]:
         elif p.is_file():
             results.append(p)
         else:
-            error_console.print(f"[yellow]Warning: path not found, skipping: {p}[/yellow]")
+            error_console.print(
+                f"[yellow]Warning: path not found, skipping: {terminal_safe(str(p))}[/yellow]"
+            )
     return results
 
 
 def _resolve_forced_format(value: str | None) -> LogFormat | None:
+    """Map `--log-format` to a `LogFormat`, accepting only formats that some
+    registered parser actually produces (derived from the registry, so the
+    accepted set cannot drift from what works)."""
     if value is None:
         return None
-    try:
-        return LogFormat(value)
-    except ValueError as exc:
-        valid = ", ".join(f.value for f in LogFormat)
-        raise typer.BadParameter(f"Invalid log format '{value}'. Valid options: {valid}") from exc
+    supported = default_registry.supported_formats()
+    wanted = value.strip().lower()
+    for fmt in supported:
+        if fmt.value == wanted:
+            return fmt
+    valid = ", ".join(f.value for f in supported)
+    raise typer.BadParameter(
+        f"Invalid log format '{strip_control_characters(value)}'. Valid options: {valid}"
+    )
 
 
 def _build_knowledge_sources(kb_config: KnowledgeConfig) -> list[KnowledgeSource]:
@@ -229,17 +260,33 @@ async def _execute_pipeline(
     with console.status("Checking Ollama..."):
         health = await ollama_manager.ensure_ready(cfg.ollama, auto_start=auto_start_ollama)
     if not health.server_running:
-        console.print(ollama_manager.format_installation_guidance(health, cfg.ollama))
+        console.print(
+            terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
+        )
         raise typer.Exit(code=1)
 
     try:
         model_name, reason = ollama_manager.select_model(
             health, cfg.ollama, requested_model=model_override
         )
-    except (ModelNotFoundError, NoModelsAvailableError):
-        console.print(ollama_manager.format_installation_guidance(health, cfg.ollama))
+    except ModelNotFoundError as exc:
+        # A model named with --model that isn't installed. (The configured
+        # default_model is only a preference and falls back instead.)
+        installed = ", ".join(terminal_safe(name) for name in exc.available_models) or "none"
+        requested = terminal_safe(exc.model_name)
+        error_console.print(f"[bold red]Model '{requested}' is not installed.[/bold red]")
+        console.print(f"Pull it with:     [bold]ollama pull {requested}[/bold]")
+        console.print(f"Installed models: {installed}")
+        raise typer.Exit(code=1) from exc
+    except NoModelsAvailableError:
+        console.print(
+            terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
+        )
         raise
-    console.print(f"[green]Using model:[/green] {model_name} [dim]({reason})[/dim]")
+    console.print(
+        f"[green]Using model:[/green] {terminal_safe(model_name)} "
+        f"[dim]({terminal_safe(reason)})[/dim]"
+    )
 
     client = OllamaClient(
         cfg.ollama.host,
@@ -258,13 +305,17 @@ async def _execute_pipeline(
             try:
                 result = factory.parse_file(path, forced_format=forced_format)
             except AILogAnalyzerError as exc:
-                error_console.print(f"[yellow]Skipping {path}: {exc}[/yellow]")
+                error_console.print(
+                    f"[yellow]Skipping {terminal_safe(str(path))}: "
+                    f"{terminal_safe(str(exc))}[/yellow]"
+                )
                 continue
             parse_results.append(result)
             all_entries.extend(result.entries)
             collector.record_parse_result(result)
             console.print(
-                f"  Parsed [bold]{path}[/bold] as {result.detected_format.value} "
+                f"  Parsed [bold]{terminal_safe(str(path))}[/bold] "
+                f"as {result.detected_format.value} "
                 f"({result.parsed_lines}/{result.total_lines} lines, "
                 f"confidence {result.confidence:.0%})"
             )
@@ -389,9 +440,12 @@ def _write_reports(report: AnalysisReport, formats: list[str], output: Path | No
         try:
             out_path.write_text(renderer(report), encoding="utf-8")
         except OSError as exc:
-            error_console.print(f"[red]Could not write {out_path}: {exc}[/red]")
+            error_console.print(
+                f"[red]Could not write {terminal_safe(str(out_path))}: "
+                f"{terminal_safe(str(exc))}[/red]"
+            )
             continue
-        console.print(f"Wrote {fmt.upper()} report to [bold]{out_path}[/bold]")
+        console.print(f"Wrote {fmt.upper()} report to [bold]{terminal_safe(str(out_path))}[/bold]")
 
 
 @app.command()
@@ -446,7 +500,10 @@ def analyze(
         error_console.print("[bold red]No log files found in the given paths.[/bold red]")
         raise typer.Exit(code=1)
 
-    requested_formats = validate_export_formats(formats) if formats.strip() else []
+    try:
+        requested_formats = validate_export_formats(formats) if formats.strip() else []
+    except ValueError as exc:
+        raise typer.BadParameter(strip_control_characters(str(exc)), param_hint="--format") from exc
     effective_stream = stream if stream is not None else cfg.ollama.stream_default_cli
     forced_format = _resolve_forced_format(log_format)
 
@@ -528,14 +585,16 @@ def check(ctx: typer.Context) -> None:
         table.add_column("Check")
         table.add_column("Status")
         for name, value in table_rows:
-            table.add_row(name, value)
+            table.add_row(name, terminal_safe(value))
         console.print(table)
 
         for err in health.errors:
-            error_console.print(f"[red]Error:[/red] {err}")
+            error_console.print(f"[red]Error:[/red] {terminal_safe(str(err))}")
 
         if not health.is_healthy:
-            console.print(ollama_manager.format_installation_guidance(health, cfg.ollama))
+            console.print(
+                terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
+            )
             raise typer.Exit(code=1)
         console.print("[bold green]Ollama is healthy and ready.[/bold green]")
 
@@ -557,12 +616,15 @@ def models(ctx: typer.Context) -> None:
             health = await ollama_health.check_health(cfg.ollama.host)
         if not health.server_running:
             error_console.print("[red]Ollama is not reachable.[/red]")
-            console.print(ollama_manager.format_installation_guidance(health, cfg.ollama))
+            console.print(
+                terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
+            )
             raise typer.Exit(code=1)
         if not health.models:
             console.print("[yellow]No models installed.[/yellow]")
             console.print(
-                f"Pull a recommended model with: ollama pull {cfg.ollama.model_preference[0]}"
+                f"Pull a recommended model with: "
+                f"ollama pull {terminal_safe(cfg.ollama.model_preference[0])}"
             )
             return
 
@@ -579,10 +641,10 @@ def models(ctx: typer.Context) -> None:
             size = f"{m.size_bytes / 1e9:.1f} GB" if m.size_bytes else "-"
             kind = "Embedding" if m.is_embedding_model else "Generation"
             table.add_row(
-                m.name,
-                m.family or "-",
-                m.parameter_size or "-",
-                m.quantization_level or "-",
+                terminal_safe(m.name),
+                terminal_safe(m.family or "-"),
+                terminal_safe(m.parameter_size or "-"),
+                terminal_safe(m.quantization_level or "-"),
                 size,
                 kind,
             )
@@ -623,13 +685,13 @@ def knowledge_stats(ctx: typer.Context) -> None:
         table.add_row("Enabled", str(stats.enabled))
         table.add_row("Total documents", str(stats.total_documents))
         table.add_row("Total chunks", str(stats.total_chunks))
-        table.add_row("Embedding model", stats.embedding_model or "-")
-        table.add_row("Persist directory", stats.persist_directory or "-")
+        table.add_row("Embedding model", terminal_safe(stats.embedding_model or "-"))
+        table.add_row("Persist directory", terminal_safe(stats.persist_directory or "-"))
         table.add_row(
             "Last indexed", stats.last_indexed_at.isoformat() if stats.last_indexed_at else "never"
         )
         for source, count in sorted(stats.sources.items()):
-            table.add_row(f"  {source}", str(count))
+            table.add_row(f"  {terminal_safe(source)}", str(count))
         console.print(table)
 
     _run_async(_run())
@@ -672,7 +734,7 @@ def cache_stats(ctx: typer.Context) -> None:
     table.add_column("Field")
     table.add_column("Value")
     table.add_row("Enabled", str(stats.enabled))
-    table.add_row("Directory", stats.directory)
+    table.add_row("Directory", terminal_safe(stats.directory))
     table.add_row("Entries", str(stats.entry_count))
     table.add_row("Size", f"{stats.size_bytes / 1024:.1f} KB")
     table.add_row("Hits (this session)", str(stats.hits))

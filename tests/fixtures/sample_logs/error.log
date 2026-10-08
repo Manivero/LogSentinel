@@ -1,0 +1,3 @@
+2026/07/24 03:30:01 [error] 1500#0: *1 open() "/var/www/html/wp-login.php" failed (2: No such file or directory), client: 203.0.113.5, server: example.com, request: "GET /wp-login.php HTTP/1.1"
+2026/07/24 03:31:00 [warn] 1500#0: *2 upstream server temporarily disabled, client: 198.51.100.20
+2026/07/24 03:32:15 [crit] 1500#0: *3 SSL_do_handshake() failed, client: 203.0.113.5

@@ -22,11 +22,11 @@ Legend: `[x]` complete and self-reviewed · `[~]` in progress · `[ ]` pending
 - [x] Report generators
 - [x] Performance metrics
 - [x] CLI interface
-- [ ] Docker setup
-- [ ] CI/CD workflows
-- [ ] Tests
-- [ ] Documentation (README, ADRs)
-- [ ] Makefile
+- [x] Docker setup (written and statically checked; **never built** — no Docker here)
+- [x] CI/CD workflows (validated locally; **never run on GitHub**)
+- [x] Tests (formal pytest suite, hermetic; ~90% coverage)
+- [x] Documentation (README, four ADRs, CHANGELOG)
+- [x] Makefile
 - [x] LICENSE
 
 ## File-level detail
@@ -149,14 +149,11 @@ Legend: `[x]` complete and self-reviewed · `[~]` in progress · `[ ]` pending
       `/api/generate` — no application code changed to make this
       possible (see convention #27)
 
-### Not yet started
-- `tests/unit/*.py`, `tests/integration/*.py` (formal pytest — fixtures
-  already exist, and every ad hoc `/home/claude/verify/` script this
-  session is a near-direct port), `docs/*.md` (ADRs), `Dockerfile`,
-  `docker-compose.yml`, `.dockerignore` review, `.github/workflows/*.yml`,
-  `Makefile`, `README.md`, `.env.example`, `requirements-api.txt` (if the
-  optional FastAPI layer is ever built — not required by the original
-  spec's completion criteria).
+### Remaining work (everything here needs something this sandbox lacks)
+See "Next steps" at the end of this file. Nothing in the original completion
+criteria is unwritten; what remains is *verification against real systems*:
+a real Ollama with real models, a real `docker build`, and a real GitHub
+Actions run.
 
 ### Test fixtures already in place (`tests/fixtures/`)
 - `sample_logs/`: `auth.log`, `syslog`, `access.log`, `error.log`,
@@ -414,6 +411,71 @@ Legend: `[x]` complete and self-reviewed · `[~]` in progress · `[ ]` pending
     `max_concurrent_requests == 1`) — otherwise concurrent streams would
     garble each other on the same console.
 
+30. **Untrusted text is neutralized at every sink, per destination.** Log
+    text, AI output, filenames, exception messages and server-supplied
+    strings are all attacker-influenced. `utils.security.terminal_safe`
+    (Rich markup + control characters + bare CR) wraps every string that
+    reaches a Rich print or table cell; `reporting.markdown` has `_md` /
+    `_code` / `_html`; `reporting.csv_report._defang` prefixes
+    formula-leading cells; `strip_control_characters` guards the AI-output
+    boundary (`repair._coerce_to_schema_bounds`) and live token rendering.
+    A new output sink needs its own escape *and* a test in
+    `tests/unit/test_output_safety.py` plus, if reachable from the CLI,
+    `TestHostileContentEndToEnd` in `tests/integration/test_workflow.py`.
+31. **Test the effect, not the string.** Markdown safety is asserted by
+    rendering with `markdown-it-py` (already installed as a Rich
+    dependency) with raw HTML enabled; terminal safety by inspecting the
+    bytes a forced-terminal `Console` emits; CSV by parsing it. Every
+    safety test was confirmed to *fail* against the unfixed code (identity
+    stub or mutation) before the fix went in. A test that passes
+    pre-fix is a bug in the test: it happened twice (a "5 cells per row"
+    table check — GFM silently drops excess cells and turns a newline
+    into a new row — and a first terminal probe whose stderr I had
+    suppressed).
+32. **The test suite is hermetic.** An autouse fixture scrubs
+    `AI_LOG_ANALYZER_*`; "Ollama unreachable" tests use
+    `UNREACHABLE_OLLAMA_URL` (`127.0.0.1:1`), never the default port
+    (which is reachable on any machine that runs Ollama — the tool's own
+    audience); terminal width is pinned by patching `main`'s import-time
+    consoles and setting `COLUMNS`. Verified under: nothing listening,
+    a fake server on 11434, hostile ambient variables, `COLUMNS` 10-200
+    and unset.
+33. **Measure dependency behavior; don't trust flags or recall.**
+    `anonymized_telemetry=False` still ran ChromaDB's capture code and
+    wrote `~/.cache/chroma/telemetry_user_id`; `NoOpProductTelemetry`
+    (selected via `chroma_product_telemetry_impl`) removes the path.
+    ChromaDB enforces `@override` at class creation, so a class without it
+    *silently disables the vector store* — which makes every "no telemetry"
+    result vacuous. Hence: assert the index really worked before asserting
+    anything negative. `USER_ID_PATH` is a class attribute; patching a
+    module global would be a silent no-op, so a control test shows the
+    stock client writes the file under the same patching.
+34. **The knowledge index mirrors its sources.** `KnowledgeChunk.chunk_id`
+    defaults to `source` (it was a random UUID per load, so the index
+    grew by a full copy every run). `build_index` deletes chunks a
+    *successfully loaded* source no longer produces, matched by the
+    `<source.name>:` prefix; a source that failed to load is left alone;
+    an index full of legacy random-ID duplicates heals on its first run.
+    Any store-backed feature needs a repeated-operation test — a single
+    run cannot reveal accumulation.
+35. **Verify CI's install separately from the dev environment.** In a fresh
+    venv, `pip install -e ".[dev]"` resolves pytest 8.x / pytest-cov 5.x /
+    rich 13.x per the declared ranges, which is not what an unpinned
+    ad hoc install gives. The full gate was re-run there. Capture pip's
+    real exit status (`$?` after a pipe reports `tail`'s). Test
+    `.gitignore` with real git: `*.log` silently excluded 5 of 9 fixtures,
+    so tests would pass locally and fail on a fresh clone. GitHub Action
+    majors were looked up (`git ls-remote`), not recalled — each recalled
+    version was one major behind.
+36. **Documentation is a set of claims; check them against the code.**
+    Errors caught this way: a rule table containing an invented rule;
+    "upsert is idempotent" and "the index is never stale" (both false);
+    `.env` documented but never forwarded by compose; `--format` where
+    ADR-0002 meant `--log-format`; an unused `curl` with a comment
+    claiming the healthcheck used it; and this file claiming the CLI had
+    been run against a real Ollama (it has only run against a mock).
+    Compose's `${VAR:-default}` substitution was simulated, not executed.
+
 ## Verification performed, cumulative across sessions
 - `python3 -c "import ..."` / dedicated scripts under `/home/claude/verify/`
   (outside the repo, not shipped) smoke-test every module against real
@@ -450,6 +512,35 @@ Legend: `[x]` complete and self-reviewed · `[~]` in progress · `[ ]` pending
      breaking searches like `"sshd"`.
   9. `MetricsCollector` could report rates in the millions from
      near-zero-duration stages.
+  10. Rich markup in log-derived text crashed the terminal report
+      (`MarkupError` on e.g. `[/x]`) and silently swallowed bracketed
+      evidence such as `[client 1.2.3.4]`.
+  11. CSV formula injection (CWE-1236): `=`/`+`/`-`/`@` cells unescaped.
+  12. Markdown injection: raw HTML, auto-fetching images, `javascript:`
+      links, backtick breakout, table corruption.
+  13. Terminal escape sequences reachable via AI output, filenames and
+      server-supplied strings; bare carriage returns.
+  14. The whole `logging` config section was dead (never applied); logs
+      went to stdout, interleaving with report output.
+  15. `--format xml` printed a raw Python traceback (uncaught `ValueError`).
+  16. `--log-format` accepted formats no parser produces
+      (`windows_event`, `nginx_access`, `unknown`).
+  17. Random per-load `KnowledgeChunk` IDs: the knowledge index grew by a
+      full copy every run (26 -> 52 -> 78), retrieval returned duplicates,
+      and chunks of deleted files were never removed.
+  18. "Disabled" ChromaDB telemetry still wrote a tracking-ID file and
+      logged `Failed to send telemetry event` errors (nothing was ever
+      actually sent: 0 connection attempts measured).
+  19. `.gitignore`'s `*.log` excluded 5 of 9 test fixtures.
+  20. Tests depended on ambient state (Ollama on 11434, `AI_LOG_ANALYZER_*`
+      variables, terminal width).
+  21. Dockerfile installed an unused `curl` under a false comment.
+  22. `docker-compose.yml` ignored `.env` although `.env.example` told
+      users to use it.
+  23. No `ollama pull` hint for a missing `--model` (original-spec gap).
+  24. My own test errors: weak assertions (cell counts, `exit_code != 0`),
+      a non-discriminating probe, and an accidental deletion of a test
+      class (noticed only because the total count didn't add up).
 - One test-design bug caught and fixed *in the test itself*, not the
   app: an early streaming-mode CLI test analyzed `access.log` without
   `--no-cache`, silently pre-warming the cache before a later
@@ -459,37 +550,27 @@ Legend: `[x]` complete and self-reviewed · `[~]` in progress · `[ ]` pending
   shared state in application code.
 - Ollama endpoint shapes cross-checked against official docs via web
   search in an earlier session.
-- Formal `pytest` suites remain a deliberately separate later phase.
-  Fixtures are already in place in `tests/fixtures/`; the ad hoc
-  `/home/claude/verify/` scripts are not shipped, but their test cases
-  are exactly what `tests/unit/` and `tests/integration/` should
-  contain — porting them is mechanical, not exploratory, work.
+- The formal `pytest` suite now exists (unit + integration, hermetic;
+  ~90% coverage, >=85% enforced by `pyproject.toml`).
+- Docker, GitHub Actions and the README's Docker section were verified only
+  as far as a sandbox without Docker or GitHub allows (see convention #35,
+  #36 and the README's "Verification status" section).
 
 ## Next steps
-Core application is now feature-complete and end-to-end verified
-(`main.py analyze` genuinely works against a real Ollama installation —
-every integration point has been exercised, just with a mocked
-transport standing in for the network call itself). What remains is
-packaging/process, not design:
-1. `tests/unit/*.py`, `tests/integration/test_workflow.py` — port the
-   `/home/claude/verify/` scripts into the real pytest suite they were
-   modeled on from the start (same fixtures, same assertions,
-   `pytest-asyncio` for the async ones). Target >85% coverage per the
-   original completion criteria.
-2. `docs/ADR-0001` through `ADR-0004` — architecture, parser design, RAG
-   design, Ollama client design. Every non-obvious decision is already
-   written down in this file's "Conventions" sections above; writing the
-   ADRs is mostly organizing that material into four documents, not
-   re-deriving it.
-3. `Dockerfile`, `docker-compose.yml`, `.dockerignore` review — multi-
-   stage build, non-root user, healthchecks, volumes for
-   logs/reports/cache/knowledge_data. `docker-compose.yml` needs an
-   `ollama` service alongside the app service.
-4. `.github/workflows/{lint,tests,release}.yml`.
-5. `Makefile` — targets are already named in the original spec
-   (`install`, `install-dev`, `lint`, `format`, `test`, `test-cov`,
-   `run`, `docker-build`, `docker-up`, `docker-down`, `clean`) and map
-   directly onto commands already used throughout this session (`ruff
-   check`, `ruff format`, `mypy`, `pytest`).
-6. `README.md`, `.env.example` — write last, once Docker/Makefile exist
-   to document accurately.
+Nothing in the original completion criteria is unwritten. What remains is
+verification against real systems, none of which this sandbox can do:
+
+1. **Run against a real Ollama and real models** (`qwen2.5:7b` first).
+   Everything AI-related has only ever met a mock transport, including
+   embeddings. Record per-model JSON conformance (how often repair/degraded
+   paths fire) and update the README's "Models" and "Verification status".
+2. **`docker build` and `docker compose` end to end.** Expect to learn
+   something (bind-mount UID 1000 permissions, healthcheck cost, ChromaDB
+   wheels on `python:3.12-slim`).
+3. **Push to GitHub and watch the three workflows run.** The action major
+   versions were looked up but their inputs never exercised. When tagging,
+   promote CHANGELOG `[Unreleased]` to the release version first.
+4. Optional: port the headless-browser interactive HTML test into the suite
+   (needs a Chromium install in CI); skip re-embedding unchanged knowledge
+   chunks via a content hash; a Windows Event Log parser; an opt-in
+   recursive directory scan; the optional FastAPI layer.

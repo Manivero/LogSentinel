@@ -12,6 +12,7 @@ from rich.text import Text
 
 from src.core.models import AnalysisReport, PerformanceMetrics, Severity
 from src.metrics.benchmark import BenchmarkResult
+from src.utils.security import terminal_safe
 
 _SEVERITY_STYLE = {
     Severity.CRITICAL: "bold white on red",
@@ -30,7 +31,7 @@ def render_report(report: AnalysisReport, console: Console) -> None:
     """Print a human-readable summary of `report` to `console`."""
     action_note = "[bold red]YES[/bold red]" if report.requires_immediate_action else "No"
     header = (
-        f"[bold]Model:[/bold] {report.model_used}   "
+        f"[bold]Model:[/bold] {terminal_safe(report.model_used)}   "
         f"[bold]Files:[/bold] {len(report.files_analyzed)}   "
         f"[bold]Detections:[/bold] {len(report.detections)}   "
         f"[bold]AI Analyses:[/bold] {len(report.ai_analyses)}   "
@@ -55,10 +56,10 @@ def render_report(report: AnalysisReport, console: Console) -> None:
             source = match.log_entry.source_ip or match.log_entry.host or "-"
             table.add_row(
                 _severity_text(match.severity),
-                f"{match.rule_id}\n{match.rule_name}",
-                match.category,
-                source,
-                match.description,
+                f"{terminal_safe(match.rule_id)}\n{terminal_safe(match.rule_name)}",
+                terminal_safe(match.category),
+                terminal_safe(source),
+                terminal_safe(match.description),
             )
         console.print(table)
     else:
@@ -75,15 +76,17 @@ def render_report(report: AnalysisReport, console: Console) -> None:
             result = record.result
             location = "-"
             if record.log_entry is not None:
-                location = f"{record.log_entry.source_file}:{record.log_entry.line_number}"
-            attack_type = result.attack_type
+                location = terminal_safe(
+                    f"{record.log_entry.source_file}:{record.log_entry.line_number}"
+                )
+            attack_type = terminal_safe(result.attack_type)
             if record.degraded:
                 attack_type = f"\u26a0\ufe0f {attack_type} (degraded)"
             table.add_row(
                 _severity_text(result.severity),
                 attack_type,
                 location,
-                result.summary,
+                terminal_safe(result.summary),
                 f"{result.confidence:.0%}",
             )
         console.print(table)
@@ -93,7 +96,8 @@ def render_report(report: AnalysisReport, console: Console) -> None:
     context = report.cross_log_context
     if context is not None and context.recurring_ips:
         console.print(
-            f"[bold]Recurring IPs across files:[/bold] {', '.join(context.recurring_ips)}"
+            f"[bold]Recurring IPs across files:[/bold] "
+            f"{', '.join(terminal_safe(ip) for ip in context.recurring_ips)}"
         )
 
 
@@ -144,7 +148,7 @@ def render_benchmark(result: BenchmarkResult, console: Console) -> None:
     table = Table(title="Benchmark Results")
     table.add_column("Statistic")
     table.add_column("Value", justify="right")
-    table.add_row("Label", result.label)
+    table.add_row("Label", terminal_safe(result.label))
     table.add_row("Iterations", str(result.iterations))
     table.add_row("Min", f"{result.min_seconds:.3f}s")
     table.add_row("Max", f"{result.max_seconds:.3f}s")

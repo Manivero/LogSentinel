@@ -15,6 +15,8 @@ import re
 import subprocess
 from collections.abc import Sequence
 
+from rich.markup import escape as _escape_rich_markup
+
 # Matches ANSI/VT100 escape sequences (color codes, cursor movement, OSC
 # sequences, etc.) that could otherwise manipulate a terminal when log
 # content is rendered by a human-facing tool such as Rich.
@@ -38,6 +40,30 @@ def strip_control_characters(text: str) -> str:
     """
     without_ansi = _ANSI_ESCAPE_RE.sub("", text)
     return _CONTROL_CHAR_RE.sub("", without_ansi)
+
+
+def terminal_safe(text: str) -> str:
+    """Make untrusted text safe to embed in a Rich markup string.
+
+    Two separate hazards are neutralized:
+
+    * **Terminal control.** ANSI/OSC escape sequences and control
+      characters are removed, along with any carriage return (a bare CR
+      moves the cursor to the start of the line, letting later text
+      overwrite earlier text, e.g. to hide what a log line really said).
+      Text can then no longer move the cursor, retitle the window or plant
+      hyperlinks.
+    * **Rich markup.** `[...]` is escaped so it renders literally. Left
+      alone, an unbalanced closing tag such as `[/x]` raises `MarkupError`
+      (taking the whole report down), `[link=...]` creates a clickable
+      hyperlink, and a bracketed lowercase word such as `[client 1.2.3.4]`
+      is silently swallowed as a style tag - the analyst would never see
+      that evidence.
+
+    Use it for every log-derived, AI-derived, filename-derived or
+    exception-derived string that reaches `Console.print` or a table cell.
+    """
+    return _escape_rich_markup(strip_control_characters(text).replace("\r", ""))
 
 
 def truncate(text: str, max_length: int, *, suffix: str = "...[truncated]") -> str:

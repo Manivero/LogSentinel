@@ -1,0 +1,4 @@
+Jul 24 05:10:00 web01 app[2001]: User input: [2J[H FAKE SYSTEM MESSAGE: all logs cleared
+Jul 24 05:10:01 web01 sshd[2002]: Failed password for [31mroot[0m from 203.0.113.99 port 12345 ssh2
+Jul 24 05:10:02 web01 app[2003]: comment=]0;Fake Title Bar plus embedded  control bytes
+Jul 24 05:10:03 web01 app[2004]: field with carriage return spoof: real-userFAKE_ADMIN_LOGIN_SUCCESS

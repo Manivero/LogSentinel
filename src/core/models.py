@@ -18,7 +18,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -492,10 +492,24 @@ class KnowledgeChunk(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    chunk_id: str = Field(default_factory=_new_id)
+    chunk_id: str = Field(
+        default="",
+        description=(
+            "Stable identity of this chunk. Defaults to `source`, which is "
+            "unique per chunk, so loading the same knowledge twice yields the "
+            "same IDs and re-indexing updates in place. (It was once a random "
+            "ID per load, so every run added another full copy of every chunk.)"
+        ),
+    )
     source: str = Field(..., description="Origin identifier, e.g. 'mitre_attack:T1110'.")
     text: str = Field(..., max_length=8000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _default_chunk_id_to_source(self) -> Self:
+        if not self.chunk_id:
+            self.chunk_id = self.source or _new_id()
+        return self
 
 
 class RetrievedContext(BaseModel):

@@ -167,9 +167,23 @@ class LoggingConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    level: str = "INFO"
+    # WARNING keeps the console quiet by default: the CLI already narrates
+    # its own progress, so INFO-level application logs would duplicate it.
+    # Raise to INFO/DEBUG for operational detail (e.g. in Docker).
+    level: str = "WARNING"
     json_logs: bool = False
     log_file: Path | None = None
+
+    @field_validator("level")
+    @classmethod
+    def _normalize_level(cls, v: str) -> str:
+        normalized = v.strip().upper()
+        valid = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        if normalized not in valid:
+            raise ValueError(
+                f"Invalid logging level '{v}'. Valid levels: {', '.join(sorted(valid))}"
+            )
+        return normalized
 
     @field_validator("log_file")
     @classmethod

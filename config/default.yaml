@@ -59,7 +59,10 @@ detection:
   enabled_categories: []             # empty = all categories enabled
 
 logging:
-  level: "INFO"
+  # DEBUG, INFO, WARNING, ERROR, or CRITICAL. WARNING keeps the console
+  # quiet since the CLI already prints its own progress; the --log-level
+  # flag overrides this for a single run.
+  level: "WARNING"
   json_logs: false
   log_file: null
 

@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from src.core.exceptions import JSONRepairError
 from src.core.models import AIAnalysisResult, Severity
 from src.utils.logger import get_logger
+from src.utils.security import strip_control_characters
 
 logger = get_logger("analysis.repair")
 
@@ -83,6 +84,16 @@ def _remove_trailing_commas(text: str) -> str:
     return _TRAILING_COMMA_RE.sub(r"\1", text)
 
 
+def _strip_controls(value: Any) -> Any:
+    """Recursively strip control characters / escape sequences from the
+    strings in a decoded JSON value."""
+    if isinstance(value, str):
+        return strip_control_characters(value)
+    if isinstance(value, list):
+        return [_strip_controls(item) for item in value]
+    return value
+
+
 def _coerce_to_schema_bounds(data: dict[str, Any]) -> dict[str, Any]:
     """Soft-repair common out-of-bounds shapes before strict validation.
 
@@ -91,8 +102,13 @@ def _coerce_to_schema_bounds(data: dict[str, Any]) -> dict[str, Any]:
     field) and normalizes a couple of common model quirks: severity given
     in the wrong case, confidence given on a 0-100 scale instead of
     0.0-1.0.
+
+    Also strips terminal control characters and escape sequences from every
+    string: the model's output is untrusted (it is shaped by attacker-
+    controlled log content) and ends up in terminals, reports and the
+    cache, so it is sanitized at this single boundary.
     """
-    coerced = dict(data)
+    coerced = {key: _strip_controls(value) for key, value in data.items()}
 
     severity = coerced.get("severity")
     if isinstance(severity, str):
@@ -174,9 +190,10 @@ def build_degraded_result(*, reason: str, raw_response_preview: str = "") -> AIA
     this way — only a zero-confidence one that's honest about the
     failure and tells the analyst to look at the entry manually.
     """
-    detail = f"Automated JSON repair failed: {reason}."
+    detail = f"Automated JSON repair failed: {strip_control_characters(reason)}."
     if raw_response_preview:
-        detail += f" Raw response preview: {raw_response_preview[:300]}"
+        # Raw model output: not yet through _coerce_to_schema_bounds.
+        detail += f" Raw response preview: {strip_control_characters(raw_response_preview)[:300]}"
     return AIAnalysisResult(
         severity=Severity.INFO,
         attack_type="Analysis Unavailable",

@@ -14,3 +14,6 @@ typer>=0.12,<1.0
 rich>=13.7,<14.0
 diskcache>=5.6,<6.0
 chromadb>=0.5,<1.0
+# Imported directly by src/knowledge/telemetry.py (ChromaDB enforces @override
+# at runtime on its component subclasses); same minimum chromadb requires.
+overrides>=7.3.1

@@ -29,6 +29,8 @@ coverage.xml
 /cache/
 /reports/
 *.log
+# ...but the test fixtures are real .log files the suite depends on:
+!tests/fixtures/**/*.log
 knowledge_data/*
 !knowledge_data/.gitkeep
 

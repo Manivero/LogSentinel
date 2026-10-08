@@ -147,12 +147,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   healthy one covering the complete pipeline, all four export formats,
   streaming, and cache hit/miss behavior across repeated invocations.
 
+- Formal `pytest` suite (unit and integration) with a shared mock-Ollama
+  transport and hermetic fixtures; coverage is enforced at >= 85%.
+- `README.md`; architecture decision records `docs/ADR-0001` to
+  `ADR-0004`; `Makefile` (install, lint, format, test, test-cov, run,
+  docker-*, clean, help).
+- `Dockerfile` (multi-stage, non-root), `docker-compose.yml` (Ollama +
+  analyzer, with `.env` forwarding via `${VAR:-default}`), `.env.example`.
+- GitHub Actions: `lint.yml`, `tests.yml`, and `release.yml` (test gate,
+  tag-vs-`VERSION` check, changelog-derived notes, image publish).
+- `terminal_safe` helper (`src/utils/security.py`) and per-destination
+  escaping in the Markdown and CSV writers; control-character stripping of
+  AI output and live-streamed tokens.
+- `ParserRegistry.supported_formats()`; `--log-format` is validated against it.
+- `VectorStore.chunk_sources()` / `delete()` and stale-chunk removal in
+  `KnowledgeBase.build_index`.
+- `NoOpProductTelemetry` (`src/knowledge/telemetry.py`) and a direct
+  `overrides` dependency.
+- A missing `--model` now prints the `ollama pull` command and the list of
+  installed models.
+
+### Changed
+- `logging.level` / `json_logs` / `log_file` from the config are now applied;
+  `--log-level` overrides them for a run. The built-in default level is
+  `WARNING` (the CLI's previous effective behavior), now validated.
+- Application logs are written to stderr instead of stdout.
+- `KnowledgeChunk.chunk_id` defaults to the chunk's `source` instead of a
+  random UUID.
+- `--log-format` accepts only formats that a registered parser produces
+  (previously also `windows_event`, `nginx_access`, `unknown`).
+
 ### Security
-- ChromaDB's `anonymized_telemetry` setting (routed through PostHog)
-  defaults to `True` upstream; explicitly disabled at vector-store client
-  construction. Verified by inspecting the dependency's actual defaults
-  before writing any integration code, not assumed from documentation —
-  see `src/knowledge/vector_store.py` module docstring.
+- ChromaDB telemetry is disabled *and* its client replaced with a no-op.
+  `anonymized_telemetry=False` alone still ran ChromaDB's capture code and
+  wrote an anonymous tracking-ID file to `~/.cache/chroma/` (measured: no
+  network connection was ever attempted). Verified with a socket guard and a
+  redirected home directory; see `src/knowledge/telemetry.py`.
+- CSV export defangs cells that begin with `=`, `+`, `-`, `@`, tab or CR
+  (CWE-1236, spreadsheet formula injection).
+- Markdown export escapes raw HTML, links, images and code-span breakouts
+  from log- and AI-derived text, and keeps tables intact.
+- Terminal output escapes Rich markup and strips escape sequences and
+  carriage returns from log-, AI-, filename- and server-derived strings.
+- AI output is stripped of control characters at the single validation
+  boundary.
 
 ### Fixed
 - `OllamaClient._post_with_retries` now correctly catches the `httpx`
@@ -189,3 +227,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires a minimum duration floor before dividing.
 
 [Unreleased]: https://github.com/your-username/ai-log-analyzer/compare/v0.1.0...HEAD
+- Rich markup in log text no longer crashes the terminal report
+  (`MarkupError`), and bracketed evidence such as `[client 1.2.3.4]` is no
+  longer silently swallowed.
+- `--format xml` now reports a clean usage error instead of a traceback.
+- The knowledge index no longer grows by a full copy of every chunk on each
+  run (26 -> 52 -> 78 chunks over three runs, with duplicate passages in
+  retrieval), and chunks of deleted or shortened files are removed; an index
+  created by the old behavior heals on its first run.
+- `.gitignore` no longer excludes the `.log` test fixtures (5 of 9 were
+  silently dropped, which would have failed every fresh clone and CI run).
+- The test suite no longer depends on whether Ollama is running locally, on
+  `AI_LOG_ANALYZER_*` variables in the environment, or on terminal width.
+- `docker-compose.yml` now honors `.env`; the Dockerfile no longer installs
+  an unused `curl`.
+- ADR-0002 named the wrong flag (`--format` for `--log-format`); ADR-0003's
+  claims about idempotent indexing and telemetry were corrected (see its
+  revision history).

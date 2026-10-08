@@ -11,6 +11,7 @@ if/elif chain. See ADR-0002.
 from __future__ import annotations
 
 from src.core.exceptions import ConfigurationError
+from src.core.models import LogFormat
 from src.parsing.base_parser import BaseParser
 
 
@@ -51,6 +52,20 @@ class ParserRegistry:
         """Registered parsers that participate in confidence-based ranking
         (excludes fallback parsers such as the generic line parser)."""
         return [p for p in self._parsers.values() if not p.is_fallback]
+
+    def supported_formats(self) -> list[LogFormat]:
+        """Distinct `LogFormat`s that at least one registered parser produces,
+        in registration order.
+
+        This is exactly the set a format can be *forced* to (see
+        `ParserFactory.parse_file(forced_format=...)`): `LogFormat` also
+        contains values, such as `UNKNOWN`, that no parser produces.
+        """
+        formats: list[LogFormat] = []
+        for parser_cls in self._parsers.values():
+            if parser_cls.log_format not in formats:
+                formats.append(parser_cls.log_format)
+        return formats
 
     def fallback(self) -> type[BaseParser] | None:
         """The first registered parser marked `is_fallback = True`, if any."""

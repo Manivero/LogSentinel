@@ -72,18 +72,32 @@ class KnowledgeBase:
         A source that fails to load, or a chunk that fails to embed, is
         logged and skipped rather than aborting the whole run — indexing
         makes as much progress as it can. Never raises.
+
+        The index ends up mirroring the sources: chunk IDs are stable, so
+        re-indexing updates in place, and chunks that a successfully loaded
+        source no longer produces (a deleted or shortened file, a removed
+        entry) are deleted. Chunks of a source that failed to load are left
+        alone, so a transient read error cannot erase good knowledge.
         """
         if not self.enabled or self._embedding_service is None or self._vector_store is None:
             return self.stats()
 
         all_chunks = []
+        loaded_names: set[str] = set()
         for source in sources:
             try:
                 chunks = source.load()
                 logger.info("Loaded %d chunk(s) from source '%s'", len(chunks), source.name)
                 all_chunks.extend(chunks)
+                loaded_names.add(source.name)
             except KnowledgeBaseError as exc:
                 logger.warning("Skipping knowledge source '%s': %s", source.name, exc)
+
+        # Before the empty-check: a source that loaded fine but is now empty
+        # (e.g. its directory was cleared) must have its old chunks removed.
+        self._remove_stale_chunks(
+            keep_ids={chunk.chunk_id for chunk in all_chunks}, loaded_names=loaded_names
+        )
 
         if not all_chunks:
             logger.warning("No knowledge chunks loaded from any source; index is empty.")
@@ -104,6 +118,24 @@ class KnowledgeBase:
             logger.warning("Indexing failed while writing to the vector store: %s", exc)
 
         return self.stats()
+
+    def _remove_stale_chunks(self, *, keep_ids: set[str], loaded_names: set[str]) -> None:
+        """Delete indexed chunks that a source loaded this run no longer
+        produces. Never raises."""
+        if self._vector_store is None:
+            return
+        stale = [
+            chunk_id
+            for chunk_id, source in self._vector_store.chunk_sources().items()
+            if source.split(":", 1)[0] in loaded_names and chunk_id not in keep_ids
+        ]
+        if not stale:
+            return
+        try:
+            self._vector_store.delete(stale)
+            logger.info("Removed %d stale chunk(s) from the knowledge base.", len(stale))
+        except VectorStoreError as exc:
+            logger.warning("Could not remove %d stale chunk(s): %s", len(stale), exc)
 
     async def retrieve_context(self, query_text: str) -> str | None:
         """Retrieve and render relevant knowledge for `query_text`.

@@ -18,6 +18,7 @@ from rich.console import Console
 
 from src.core.exceptions import OllamaError
 from src.utils.logger import get_logger
+from src.utils.security import strip_control_characters
 
 logger = get_logger("ollama.streaming")
 
@@ -85,7 +86,11 @@ async def consume_stream(
             chunks.append(chunk)
             chunk_count += 1
             if live_render:
-                render_console.print(chunk, end="", markup=False, highlight=False)
+                # markup=False stops `[...]` being parsed; stripping stops the
+                # model emitting escape sequences (Rich leaves ESC alone).
+                render_console.print(
+                    strip_control_characters(chunk), end="", markup=False, highlight=False
+                )
     except OllamaError as exc:
         interrupted = True
         error_message = str(exc)

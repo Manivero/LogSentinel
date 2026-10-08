@@ -1,0 +1,50 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: pytest (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      # pyproject.toml's pytest addopts already enable --cov=src and
+      # coverage.fail_under = 85, so a plain `pytest` enforces the
+      # coverage threshold. Warnings are deliberately NOT promoted to
+      # errors: the only ones emitted today come from inside ChromaDB's
+      # own code (a Pydantic deprecation) and are not fixable here.
+      - name: Run tests with coverage
+        run: pytest
+
+      # Stored as a workflow artifact rather than sent to a third-party
+      # coverage service, in keeping with the project's no-telemetry,
+      # fully-local stance.
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-xml-py${{ matrix.python-version }}
+          path: coverage.xml
+          if-no-files-found: warn

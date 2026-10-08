@@ -9,7 +9,10 @@ PostHog) defaults to `True`. This is explicitly disabled at client
 construction below: confirmed by installing chromadb and inspecting
 `chromadb.config.Settings()`'s defaults directly rather than assuming,
 since a "100% local, no telemetry" tool would otherwise silently phone
-home through this one dependency.
+home through this one dependency. That flag alone proved insufficient
+(Chroma still runs its telemetry code, logs errors, and writes a tracking
+ID file), so the client is also replaced with a no-op - see
+`src.knowledge.telemetry`.
 
 Broad `except Exception` is used deliberately (not carelessly) around
 Chroma calls: Chroma 1.x is Rust-backed internally and its exception
@@ -35,6 +38,9 @@ from src.utils.logger import get_logger
 logger = get_logger("knowledge.vector_store")
 
 _COLLECTION_NAME = "ai_log_analyzer_knowledge"
+# Resolved by ChromaDB from this dotted path, so it must stay in sync with
+# the class in src/knowledge/telemetry.py (a test verifies it resolves).
+_NOOP_TELEMETRY = "src.knowledge.telemetry.NoOpProductTelemetry"
 _METADATA_RESERVED_KEYS = {"source"}
 
 
@@ -49,7 +55,11 @@ class VectorStore:
             persist_directory.mkdir(parents=True, exist_ok=True)
             self._client = chromadb.PersistentClient(
                 path=str(persist_directory),
-                settings=Settings(anonymized_telemetry=False, allow_reset=True),
+                settings=Settings(
+                    anonymized_telemetry=False,
+                    chroma_product_telemetry_impl=_NOOP_TELEMETRY,
+                    allow_reset=True,
+                ),
             )
             self._collection = self._client.get_or_create_collection(
                 name=_COLLECTION_NAME, metadata={"hnsw:space": "cosine"}
@@ -148,6 +158,39 @@ class VectorStore:
             logger.warning("Could not read vector store metadata: %s", exc)
             return []
         return [m or {} for m in (all_items.get("metadatas") or [])]
+
+    def chunk_sources(self) -> dict[str, str]:
+        """Map every indexed chunk ID to its `source` string (e.g.
+        `owasp:A03`). Read path: degrades to an empty mapping on failure."""
+        if self._collection is None:
+            return {}
+        try:
+            items = self._collection.get(include=["metadatas"])
+        except Exception as exc:
+            logger.warning("Could not read vector store contents: %s", exc)
+            return {}
+        ids = items.get("ids") or []
+        metadatas = items.get("metadatas") or []
+        return {
+            chunk_id: str((metadata or {}).get("source", ""))
+            for chunk_id, metadata in zip(ids, metadatas, strict=False)
+        }
+
+    def delete(self, chunk_ids: list[str]) -> None:
+        """Remove the chunks with the given IDs.
+
+        Raises:
+            VectorStoreError: On any underlying storage failure (write path:
+                see `upsert` for why writes raise instead of degrading).
+        """
+        if self._collection is None:
+            raise VectorStoreError("Vector store is not initialized.")
+        if not chunk_ids:
+            return
+        try:
+            self._collection.delete(ids=chunk_ids)
+        except Exception as exc:
+            raise VectorStoreError(f"Failed to delete {len(chunk_ids)} chunk(s)") from exc
 
     def reset(self) -> None:
         """Delete every indexed chunk."""
