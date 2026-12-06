@@ -39,6 +39,8 @@ dev = [
     "ruff>=0.5,<1.0",
     "mypy>=1.10,<2.0",
     "types-PyYAML>=6.0,<7.0",
+    # Builds the toy models for the opt-in real-Ollama suite (tests/real_ollama).
+    "gguf>=0.19",
 ]
 
 [project.urls]
@@ -115,11 +117,12 @@ ignore_missing_imports = true
 # --------------------------------------------------------------------------
 [tool.pytest.ini_options]
 minversion = "8.0"
-addopts = "-ra --strict-markers --cov=src --cov-report=term-missing --cov-report=xml"
+addopts = "-ra --strict-markers -m \"not real_ollama\" --cov=src --cov-report=term-missing --cov-report=xml"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: marks tests that require a running Ollama server",
+    "real_ollama: runs against a real Ollama binary (opt-in: pytest -m real_ollama --no-cov)",
 ]
 
 [tool.coverage.run]

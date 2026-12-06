@@ -4,6 +4,7 @@ Ollama, prompts, repair, and caching together."""
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 import httpx
@@ -205,3 +206,180 @@ class TestAnalyzeMany:
             for i, r in enumerate(records)
         )
         assert scripted.call_count == 5
+
+
+class TestMalformedModelOutput:
+    """Responses seen from a real server running a model that cannot produce
+    the schema (including grammar-constrained `format=json` output)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "response",
+        [
+            "{}",
+            "{\t\n    }",
+            '{"": null}',
+            json.dumps({"a": "x" * 50_000}),
+            '{"\u001b[31m": "\u001b]0;PWNED\u0007"}',
+        ],
+        ids=[
+            "empty-object",
+            "whitespace-object",
+            "empty-key",
+            "oversized-payload",
+            "terminal-escape-sequence",
+        ],
+    )
+    async def test_every_such_response_degrades_instead_of_raising(self, response: str) -> None:
+        scripted = ScriptedTransport([response, response])
+        analyzer = AIAnalyzer(
+            client_for(scripted),
+            AnalyzerSettings(
+                model_name="qwen2.5:7b", use_cache=False, max_retries_on_repair_failure=1
+            ),
+        )
+        record = await analyzer.analyze_entry(make_entry())
+        assert record.degraded is True
+        assert len(record.result.detailed_analysis) <= 2000
+        assert "\x1b" not in record.result.detailed_analysis
+        assert scripted.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_logging_is_concise_and_warns_once_per_degraded_entry(self) -> None:
+        records: list[logging.LogRecord] = []
+
+        class Collect(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                records.append(record)
+
+        app_logger = logging.getLogger("ai_log_analyzer")
+        handler = Collect()
+        previous_level = app_logger.level
+        app_logger.addHandler(handler)
+        app_logger.setLevel(logging.INFO)
+        try:
+            scripted = ScriptedTransport(["{}", "{}"])
+            analyzer = AIAnalyzer(
+                client_for(scripted),
+                AnalyzerSettings(
+                    model_name="qwen2.5:7b", use_cache=False, max_retries_on_repair_failure=1
+                ),
+            )
+            await analyzer.analyze_entry(make_entry())
+        finally:
+            app_logger.removeHandler(handler)
+            app_logger.setLevel(previous_level)
+
+        messages = [r.getMessage() for r in records if r.name.endswith("ai_analyzer")]
+        assert messages, "expected the analyzer to log something"
+        assert all(len(m) < 500 for m in messages)
+        assert not any("validation error" in m.lower() or "pydantic" in m.lower() for m in messages)
+        warnings = [
+            r for r in records if r.levelno >= logging.WARNING and r.name.endswith("ai_analyzer")
+        ]
+        assert len(warnings) == 1  # one per degraded entry, not one per attempt
+        assert "missing required field(s)" in warnings[0].getMessage()
+
+
+class CountedTransport:
+    """Plays back (text, prompt_tokens, completion_tokens) per /api/generate
+    call, answering streaming requests with the counts in the final chunk, as
+    a real server does."""
+
+    def __init__(self, script: list[tuple[str, int | None, int | None]]) -> None:
+        self.script = list(script)
+        self.call_count = 0
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path != "/api/generate":
+            return httpx.Response(404, json={"error": "not found"})
+        self.call_count += 1
+        text, prompt_tokens, completion_tokens = self.script.pop(0)
+        counts: dict[str, int] = {}
+        if prompt_tokens is not None:
+            counts["prompt_eval_count"] = prompt_tokens
+        if completion_tokens is not None:
+            counts["eval_count"] = completion_tokens
+        if json.loads(request.content).get("stream"):
+            half = len(text) // 2
+            lines = [
+                json.dumps({"response": text[:half], "done": False}),
+                json.dumps({"response": text[half:], "done": True, **counts}),
+            ]
+            return httpx.Response(200, content="\n".join(lines) + "\n")
+        return httpx.Response(200, json={"response": text, "done": True, **counts})
+
+
+def counted_analyzer(
+    transport: CountedTransport, *, stream: bool = False, cache: ResponseCache | None = None
+) -> AIAnalyzer:
+    return AIAnalyzer(
+        OllamaClient("http://localhost:11434", transport=httpx.MockTransport(transport.handler)),
+        AnalyzerSettings(
+            model_name="qwen2.5:7b",
+            use_cache=cache is not None,
+            stream=stream,
+            live_render=False,
+            max_retries_on_repair_failure=1,
+        ),
+        cache=cache,
+    )
+
+
+class TestServerReportedTokenCounts:
+    """The record carries the token counts the model server reported, summed
+    over every attempt (a retry after an unusable answer is real work). They
+    were once estimated from the result text, which for a degraded result is
+    just the length of the placeholder sentence."""
+
+    @pytest.mark.asyncio
+    async def test_a_first_attempt_success_carries_its_counts(self) -> None:
+        analyzer = counted_analyzer(CountedTransport([(VALID_RESPONSE, 100, 40)]))
+        record = await analyzer.analyze_entry(make_entry())
+        assert (record.prompt_tokens, record.completion_tokens) == (100, 40)
+
+    @pytest.mark.asyncio
+    async def test_counts_are_summed_across_a_retry(self) -> None:
+        transport = CountedTransport([(UNREPAIRABLE_GARBAGE, 100, 30), (VALID_RESPONSE, 100, 40)])
+        record = await counted_analyzer(transport).analyze_entry(make_entry())
+        assert record.degraded is False
+        assert (record.prompt_tokens, record.completion_tokens) == (200, 70)
+
+    @pytest.mark.asyncio
+    async def test_a_degraded_result_still_counts_the_tokens_the_model_produced(self) -> None:
+        transport = CountedTransport(
+            [(UNREPAIRABLE_GARBAGE, 100, 30), (UNREPAIRABLE_GARBAGE, 110, 31)]
+        )
+        record = await counted_analyzer(transport).analyze_entry(make_entry())
+        assert record.degraded is True
+        assert (record.prompt_tokens, record.completion_tokens) == (210, 61)
+
+    @pytest.mark.asyncio
+    async def test_counts_stay_unset_when_the_server_reports_none(self) -> None:
+        analyzer = counted_analyzer(CountedTransport([(VALID_RESPONSE, None, None)]))
+        record = await analyzer.analyze_entry(make_entry())
+        assert record.prompt_tokens is None
+        assert record.completion_tokens is None
+
+    @pytest.mark.asyncio
+    async def test_streaming_takes_the_counts_from_the_final_chunk(self) -> None:
+        analyzer = counted_analyzer(CountedTransport([(VALID_RESPONSE, 80, 25)]), stream=True)
+        record = await analyzer.analyze_entry(make_entry())
+        assert record.degraded is False
+        assert (record.prompt_tokens, record.completion_tokens) == (80, 25)
+
+    @pytest.mark.asyncio
+    async def test_a_cache_hit_keeps_the_counts_but_is_marked_as_cached(
+        self, tmp_path: Path
+    ) -> None:
+        cache = ResponseCache(tmp_path / "cache", ttl_seconds=3600, size_limit_bytes=10_000_000)
+        transport = CountedTransport([(VALID_RESPONSE, 100, 40)])
+        analyzer = counted_analyzer(transport, cache=cache)
+        entry = make_entry()
+        first = await analyzer.analyze_entry(entry)
+        second = await analyzer.analyze_entry(entry)
+        assert transport.call_count == 1
+        assert first.from_cache is False
+        assert second.from_cache is True  # the collector must not count these tokens again
+        assert (second.prompt_tokens, second.completion_tokens) == (100, 40)
+        cache.close()

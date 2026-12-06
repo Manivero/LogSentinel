@@ -448,10 +448,22 @@ class ModelInfo(BaseModel):
     family: str | None = None
     parameter_size: str | None = None
     quantization_level: str | None = None
+    # What the server says the model can do, e.g. ["completion"] or
+    # ["embedding"]. None when it does not say (older Ollama versions).
+    capabilities: list[str] | None = None
 
     @property
     def is_embedding_model(self) -> bool:
-        """Heuristic: embedding models commonly include 'embed' in their name."""
+        """True for a model that can only embed, never generate.
+
+        When the server reports capabilities they are authoritative: popular
+        embedding models such as `all-minilm` and `bge-m3` have no "embed" in
+        their name, and a name-only guess would offer them to the analyzer as
+        a generation model. Without capabilities (older servers) it falls
+        back to the name heuristic.
+        """
+        if self.capabilities:
+            return "embedding" in self.capabilities and "completion" not in self.capabilities
         return "embed" in self.name.lower()
 
 
@@ -487,6 +499,12 @@ class OllamaHealthStatus(BaseModel):
 # ============================================================================
 
 
+# Upper bound on a knowledge chunk's text. Shared with the configuration's
+# `knowledge.chunk_size` so a value the config accepts can never produce a
+# chunk the model then rejects (which crashed indexing with a ValidationError).
+KNOWLEDGE_CHUNK_MAX_CHARS = 8000
+
+
 class KnowledgeChunk(BaseModel):
     """A chunk of source knowledge text prepared for embedding/indexing."""
 
@@ -502,7 +520,7 @@ class KnowledgeChunk(BaseModel):
         ),
     )
     source: str = Field(..., description="Origin identifier, e.g. 'mitre_attack:T1110'.")
-    text: str = Field(..., max_length=8000)
+    text: str = Field(..., max_length=KNOWLEDGE_CHUNK_MAX_CHARS)
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -564,7 +582,13 @@ class AIMetrics(BaseModel):
     requests_made: int = 0
     cache_hits: int = 0
     cache_misses: int = 0
+    # Tokens the model produced / was given in THIS run, as reported by the
+    # server. Cache hits contribute nothing: no generation happened.
+    prompt_tokens: int = 0
     tokens_generated: int = 0
+    # True if any count had to be estimated because the server did not
+    # report one (so the totals are approximate or incomplete).
+    tokens_estimated: bool = False
     tokens_per_second: float = 0.0
     duration_seconds: float = 0.0
     retries: int = 0

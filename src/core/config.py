@@ -21,6 +21,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from src.core.exceptions import ConfigurationError
+from src.core.models import KNOWLEDGE_CHUNK_MAX_CHARS
 
 # Bundled default config, relative to the repository root (src/core/config.py
 # -> src/core -> src -> repo root).
@@ -104,7 +105,7 @@ class KnowledgeConfig(BaseModel):
     )
     top_k: int = Field(default=5, ge=1, le=50)
     similarity_threshold: float = Field(default=0.3, ge=0.0, le=1.0)
-    chunk_size: int = Field(default=800, ge=100)
+    chunk_size: int = Field(default=800, ge=100, le=KNOWLEDGE_CHUNK_MAX_CHARS)
     chunk_overlap: int = Field(default=100, ge=0)
     knowledge_version: str = "v1"
 

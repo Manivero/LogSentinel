@@ -100,9 +100,11 @@ class TestLogFile:
         assert record["message"] == "to-file"
 
     def test_unwritable_log_file_degrades_without_raising(
-        self, capsys: pytest.CaptureFixture[str]
+        self, capsys: pytest.CaptureFixture[str], tmp_path: Path
     ) -> None:
-        configure_logging("INFO", log_file=Path("/proc/cannot_write_here/app.log"))
+        parent_file = tmp_path / "not-a-directory"
+        parent_file.write_text("block", encoding="utf-8")
+        configure_logging("INFO", log_file=parent_file / "app.log")
         get_logger("probe").info("still-logging")
         assert "still-logging" in capsys.readouterr().err
 

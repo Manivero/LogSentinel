@@ -237,7 +237,12 @@ def _render_metrics(report: AnalysisReport) -> list[str]:
     lines.append(f"| Detection | Rules evaluated | {metrics.detection.rules_evaluated} |")
     lines.append(f"| AI Analysis | Requests made | {metrics.ai.requests_made} |")
     lines.append(f"| AI Analysis | Cache hit rate | {metrics.ai.cache_hit_rate:.0%} |")
-    lines.append(f"| AI Analysis | Tokens/sec | {metrics.ai.tokens_per_second:.1f} |")
+    approx = "~" if metrics.ai.tokens_estimated else ""
+    note = " (estimated)" if metrics.ai.tokens_estimated else ""
+    lines.append(
+        f"| AI Analysis | Tokens generated | {approx}{metrics.ai.tokens_generated}{note} |"
+    )
+    lines.append(f"| AI Analysis | Tokens/sec | {approx}{metrics.ai.tokens_per_second:.1f}{note} |")
     lines.append(f"| Total | Wall clock time | {metrics.total_wall_time_seconds:.2f}s |")
     lines.append("")
     return lines

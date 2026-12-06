@@ -147,8 +147,13 @@ print installation guidance rather than a traceback.
 ## Reports and export formats
 
 Every run prints a terminal summary and a performance table (parsing
-lines/sec, detection events/sec, AI requests, tokens, tokens/sec, cache hit
-rate, wall-clock time).
+lines/sec, detection events/sec, AI requests, prompt and generated tokens,
+tokens/sec, cache hit rate, wall-clock time).
+
+Token figures are the counts Ollama itself reports, summed over every attempt
+(a retry after an unusable answer is real work), and results served from the
+cache add none, since nothing was generated. If a server reports no counts,
+the totals fall back to a rough estimate and are shown as `~N (estimated)`.
 
 | Format | Notes |
 |---|---|
@@ -225,8 +230,17 @@ The tool never hard-codes a model. Selection order:
    `qwen2.5:7b`, `qwen2.5:14b`, `llama3.2`, `mistral`, `gemma3`.
 4. Any other installed generation model.
 
+Names follow Ollama's rule that a name without a tag means `:latest`, so
+`--model llama3.2` finds an installed `llama3.2:latest`, and the tag-less
+entries in the default preference list match the models you pulled. A
+different tag is a different model (`qwen2.5` does not match `qwen2.5:7b`).
+
 The selected model and the reason it was chosen are printed at the start of
-every run. Embedding-only models are never chosen for analysis.
+every run. Embedding-only models are never chosen *automatically* for analysis
+(naming one explicitly with `--model` or in your preference list is honoured).
+Whether a model is an embedder comes from the capabilities the server reports
+(so `all-minilm` and `bge-m3` are recognised although their names do not say
+"embed"); against older servers that report none, the name is used instead.
 
 `qwen2.5:7b` is the default first choice as a balance of speed and quality for
 log analysis. See [Verification status](#verification-status-and-known-limitations)
@@ -359,6 +373,12 @@ enough — stock ChromaDB still runs its telemetry code and writes an
 anonymous tracking-ID file to `~/.cache/chroma/` even when "disabled". A test
 suite check guards this.
 
+Ollama itself is a separate program with its own network behavior: in testing,
+its server log showed it trying to reach `ollama.com` at startup (to fetch a
+cloud model list and model recommendations) on its own. That is outside this
+tool, but if you need strictly offline operation, check Ollama's settings or
+block its egress.
+
 Prompt-injection defenses reduce risk but cannot eliminate it: treat AI
 findings as leads to verify, particularly for logs from untrusted sources.
 
@@ -418,9 +438,27 @@ make clean            # remove caches and build artifacts (not ~/.ai-log-analyze
 make help             # list all targets
 ```
 
-The suite is hermetic: it never needs a real Ollama server (a mock transport
-stands in for it) and does not depend on whether one happens to be running,
-on `AI_LOG_ANALYZER_*` variables in your shell, or on terminal width.
+The default suite is hermetic: it never needs a real Ollama server (a mock
+transport stands in for it) and does not depend on whether one happens to be
+running, on `AI_LOG_ANALYZER_*` variables in your shell, or on terminal width.
+
+**Real-Ollama suite (opt-in).** Mocks encode assumptions, and several real
+defects (model-name tags, a server that died with the CLI, a degraded-result
+crash) only appeared against an actual server. `tests/real_ollama/` runs
+against a real `ollama` binary on your `PATH`:
+
+```bash
+make install-dev        # includes `gguf`, used to build the toy models
+make test-real-ollama   # = pytest -m real_ollama --no-cov
+```
+
+Each run starts a private server (its own port, model directory and `HOME`,
+so it never touches your running Ollama or your models) and imports two
+tiny randomly-initialised models generated locally — nothing is downloaded.
+Those models emit gibberish, so the suite checks real HTTP, streaming,
+embeddings, error responses, model naming, auto-start and the CLI's
+behavior — not the *quality* of any model's analysis. If the `ollama` binary
+or `gguf` is missing, the tests skip.
 
 ```
 src/
@@ -447,7 +485,10 @@ the only module that imports every package). Design decisions are recorded in:
 - [ADR-0004: Ollama client design](docs/ADR-0004-ollama-client-design.md)
 
 GitHub Actions run `ruff` + `mypy` (lint), `pytest` with the coverage
-threshold (tests), and on a version tag the release workflow (below).
+threshold (tests), the real-Ollama suite (on demand and on pull requests that
+touch the code talking to Ollama; it downloads the Ollama release and
+verifies its checksum, but no model weights), and on a version tag the
+release workflow (below).
 
 ## Releasing
 
@@ -466,7 +507,7 @@ GitHub Container Registry, and creates the GitHub release.
 
 ## Verification status and known limitations
 
-What is covered by automated tests (well over 350, at roughly 90% line
+What is covered by automated tests (over 400, at roughly 90% line
 coverage): parsing of every built-in format, detection rules and
 correlation, prompt-injection and output-sanitization behavior, JSON repair,
 caching, the Ollama client (against a mock server), the knowledge base
@@ -476,14 +517,19 @@ resolved from `pyproject.toml` in a fresh environment, and under hostile
 conditions (a server already listening on Ollama's port, ambient
 configuration variables, extreme terminal widths).
 
+In addition, an opt-in suite (over twenty tests) runs against a **real Ollama server**
+(0.40.1 when last run) with generated toy models: real HTTP and streaming
+wire formats, error responses, embeddings, model naming, `--auto-start-ollama`
+with the real binary, the empty-server case, and whole CLI runs.
+
 What has **not** been exercised, and should be checked before relying on it:
 
-- **Real models.** All AI behavior is tested against a mock Ollama server.
-  The tool has not yet been run against live `qwen2.5`, `llama3.2`, `mistral`
-  or `gemma3` output, so real-world JSON conformance and analysis quality per
-  model are unmeasured. The JSON-repair and degraded-result paths exist
-  precisely because models vary. The same goes for real embedding models:
-  retrieval was tested with a mock embedder.
+- **Real language models.** The protocol layer has met a real server, but only
+  with toy models that emit gibberish. Nothing has run against live
+  `qwen2.5`, `llama3.2`, `mistral` or `gemma3`, so how often real models
+  produce schema-conforming JSON (versus triggering repair or the degraded
+  fallback), their analysis quality, and speed/timeouts on real hardware are
+  all unmeasured, as is retrieval quality with a real embedding model.
 - **Docker.** The `Dockerfile` and `docker-compose.yml` have not been built or
   run. What *was* checked: the YAML parses; every copied path exists; the
   application runs from a tree containing only the paths the image copies,

@@ -43,3 +43,4 @@ Thumbs.db
 # --- Packaging artifacts ---
 *.zip
 *.tar.gz
+ai-log-analyzer-report.*

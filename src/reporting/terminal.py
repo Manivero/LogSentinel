@@ -125,8 +125,12 @@ def render_metrics(metrics: PerformanceMetrics, console: Console) -> None:
 
     table.add_row("AI Analysis", "Requests made", str(metrics.ai.requests_made))
     table.add_row("AI Analysis", "Cache hit rate", f"{metrics.ai.cache_hit_rate:.0%}")
-    table.add_row("AI Analysis", "Tokens generated", str(metrics.ai.tokens_generated))
-    table.add_row("AI Analysis", "Tokens/sec", f"{metrics.ai.tokens_per_second:.1f}")
+    # Counts come from the server; if any had to be estimated, say so.
+    approx = "~" if metrics.ai.tokens_estimated else ""
+    note = " (estimated)" if metrics.ai.tokens_estimated else ""
+    table.add_row("AI Analysis", "Prompt tokens", str(metrics.ai.prompt_tokens))
+    table.add_row("AI Analysis", "Tokens generated", f"{approx}{metrics.ai.tokens_generated}{note}")
+    table.add_row("AI Analysis", "Tokens/sec", f"{approx}{metrics.ai.tokens_per_second:.1f}{note}")
     table.add_row("AI Analysis", "Degraded results", str(metrics.ai.degraded_results))
     table.add_row("AI Analysis", "Duration", f"{metrics.ai.duration_seconds:.2f}s")
 

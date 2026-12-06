@@ -35,13 +35,12 @@ class StreamResult:
 
     @property
     def approx_tokens(self) -> int:
-        """Rough token estimate (chars / 4) used only for the tokens/sec metric.
+        """Rough token estimate (chars / 4) from the streamed text.
 
-        This is a heuristic, not a real tokenizer count — Ollama does not
-        return exact generated-token counts on `/api/generate` stream
-        chunks in a model-agnostic way, so an approximation keeps the
-        performance-metrics feature useful without hardcoding any
-        particular model's tokenizer.
+        A heuristic, not a tokenizer count. The exact figure is reported by
+        the server in the final stream chunk; request it by passing a
+        `GenerationStats` to `OllamaClient.generate_stream`. The performance
+        metrics use that, not this.
         """
         return max(1, len(self.text) // 4)
 

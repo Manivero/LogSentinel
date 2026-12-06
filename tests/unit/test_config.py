@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from src.core.config import (
     AppConfig,
+    KnowledgeConfig,
     LoggingConfig,
     OllamaConfig,
     ParsingConfig,
@@ -17,6 +18,7 @@ from src.core.config import (
     load_config,
 )
 from src.core.exceptions import ConfigurationError
+from src.core.models import KNOWLEDGE_CHUNK_MAX_CHARS, KnowledgeChunk
 
 
 class TestDefaultConfig:
@@ -147,3 +149,29 @@ class TestLoggingConfig:
         monkeypatch.setenv("AI_LOG_ANALYZER_LOG_LEVEL", "loud")
         with pytest.raises(ConfigurationError):
             load_config()
+
+
+class TestKnowledgeChunkSizeBounds:
+    """`knowledge.chunk_size` once had no upper bound while a knowledge chunk
+    is capped at 8000 characters, so a value the config accepted crashed
+    indexing with a ValidationError."""
+
+    def test_the_largest_valid_size_is_accepted(self) -> None:
+        assert KnowledgeConfig(chunk_size=KNOWLEDGE_CHUNK_MAX_CHARS).chunk_size == 8000
+
+    def test_a_size_above_the_chunk_limit_is_rejected_at_config_time(self) -> None:
+        with pytest.raises(ValidationError):
+            KnowledgeConfig(chunk_size=KNOWLEDGE_CHUNK_MAX_CHARS + 1)
+
+    def test_loading_such_a_config_file_is_a_clean_configuration_error(
+        self, tmp_path: Path
+    ) -> None:
+        path = tmp_path / "c.yaml"
+        path.write_text("knowledge:\n  chunk_size: 10000\n")
+        with pytest.raises(ConfigurationError):
+            load_config(path)
+
+    def test_the_config_limit_is_the_model_limit(self) -> None:
+        field = KnowledgeChunk.model_fields["text"]
+        limits = [m.max_length for m in field.metadata if hasattr(m, "max_length")]
+        assert limits == [KNOWLEDGE_CHUNK_MAX_CHARS]

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from src.core.exceptions import KnowledgeBaseError
-from src.core.models import KnowledgeChunk
+from src.core.models import KNOWLEDGE_CHUNK_MAX_CHARS, KnowledgeChunk
 from src.knowledge.base import KnowledgeSource
 from src.knowledge.embeddings import chunk_text
 from src.utils.logger import get_logger
@@ -56,7 +56,9 @@ class CustomDirectorySource(KnowledgeSource):
                 continue
 
             relative = path.relative_to(self.directory)
-            pieces = chunk_text(text, chunk_size=self._chunk_size, overlap=self._chunk_overlap)
+            # Clamp: a chunk larger than the model allows would raise instead of load.
+            size = min(self._chunk_size, KNOWLEDGE_CHUNK_MAX_CHARS)
+            pieces = chunk_text(text, chunk_size=size, overlap=self._chunk_overlap)
             for index, piece in enumerate(pieces):
                 chunks.append(
                     KnowledgeChunk(

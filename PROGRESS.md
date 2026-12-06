@@ -476,6 +476,50 @@ Actions run.
     been run against a real Ollama (it has only run against a mock).
     Compose's `${VAR:-default}` substitution was simulated, not executed.
 
+37. **Mocks encode assumptions; run against the real system.** Six defects
+    survived hundreds of mock-based tests and appeared only when the CLI met
+    a real Ollama 0.40.1 (see bugs 25-30). `tests/real_ollama/` keeps that
+    check repeatable: a private server per run (own port, `OLLAMA_MODELS` and
+    `HOME`, so it never touches a developer's Ollama), two toy models
+    generated locally with `gguf` (a completion model and an embedding model
+    with a pooling type), opt-in via `-m real_ollama` (`make
+    test-real-ollama`). No weights are downloaded. The toy models emit
+    gibberish, so the suite verifies plumbing and failure handling - real
+    HTTP, streaming, embeddings, error bodies, model naming, auto-start, the
+    empty-server case, whole CLI runs - **not** model quality. The
+    `real-ollama.yml` workflow was rehearsed by extracting its `run:` script
+    from the YAML and executing it verbatim. Optional-dependency imports in
+    that package are lazy: pytest imports deselected modules too, and a
+    missing `gguf` once broke collection of the whole ordinary suite.
+38. **A mutation that is not caught may mean redundant guards, not a weak
+    test.** Reverting to random chunk IDs did not fail the real
+    knowledge-base test because stale-chunk removal healed the index;
+    breaking both reproduced the original `[27, 54]` doubling. Likewise the
+    short failure message and the bounded degraded-result builder each
+    prevent the overflow. Do the double mutation to prove a test has teeth,
+    and keep a unit test per layer.
+39. **A bounded model fed unbounded external text crashes.** Anything written
+    into a field with `max_length` (`AIAnalysisResult.detailed_analysis`,
+    `KnowledgeChunk.text`) from external data must be truncated by the
+    producer or bounded by configuration (`KNOWLEDGE_CHUNK_MAX_CHARS` is
+    shared by model and config so they cannot drift). `AILogAnalyzerError`
+    appends `details` to `str(exc)`, which reaches logs and the terminal, so
+    details must be truncated and control-character free.
+40. **Process notes for this sandbox.** Do not pipe a long CLI run into
+    `head`: SIGPIPE kills it before it writes its reports (the "failure" was
+    mine). `sh` has no `$PIPESTATUS` or `<(...)`; use `bash -c`. Background
+    processes are killed between commands, so start a server inside the
+    command that uses it. A single command is limited to 300 s: split slow
+    installs and use `timeout`. A mutation check proves nothing unless the
+    script asserts that its mutation applied (one "passed" because the script
+    had failed its own assertion; re-run until it prints "mutation applied").
+41. **Checkpoint after every unit of work, without exception.** `/tmp`,
+    installs and the whole working tree vanish on a sandbox reset; only
+    `/mnt/user-data/outputs` survives. A stretch of work (the real-Ollama
+    suite, its wiring and its docs) was lost because it was not saved
+    first, and had to be rebuilt from the conversation. Anything worth
+    keeping belongs in the repository, and the zip follows each step.
+
 ## Verification performed, cumulative across sessions
 - `python3 -c "import ..."` / dedicated scripts under `/home/claude/verify/`
   (outside the repo, not shipped) smoke-test every module against real
@@ -541,6 +585,33 @@ Actions run.
   24. My own test errors: weak assertions (cell counts, `exit_code != 0`),
       a non-discriminating probe, and an accidental deletion of a test
       class (noticed only because the total count didn't add up).
+  25. `--auto-start-ollama` launched the server via asyncio's subprocess API,
+      which kills a running child at interpreter exit: the "detached
+      background service" died with the CLI (documented otherwise).
+  26. `check` printed "healthy and ready" with no generation model
+      installed; the guidance was a blank line for an embedding-only install.
+  27. Model names were compared as exact strings. A real server reports
+      `llama3.2:latest`, so `--model llama3.2` and the tag-less default
+      preference list (`llama3.2`, `mistral`, `gemma3`) never matched.
+  28. The degraded-result path itself crashed on a real model's malformed
+      output: the pydantic dump in its explanation overflowed the
+      2000-character `detailed_analysis` limit (`ValidationError`).
+  29. Multi-line pydantic dumps flooded the console, twice per entry (the
+      exception text carried unbounded details).
+  30. `knowledge.chunk_size` > 8000 crashed indexing (config had no bound
+      while `KnowledgeChunk.text` caps at 8000).
+  31. The token metrics were estimates (`len(text) // 4` of the *result*,
+      so the placeholder sentence for a degraded result, with cache hits
+      counted) shown as exact, justified by a comment claiming Ollama reports
+      no counts. A real server reports `eval_count`/`prompt_eval_count`; the
+      collector now uses them, flags any estimate, and skips cache hits.
+  32. Embedding models were recognised by name only (`"embed" in name`), so
+      `all-minilm`, `bge-m3` and similar were treated as generation models,
+      chosen for analysis by the fallback, and `check` said "ready" with only
+      such a model installed. A real server reports `capabilities`
+      (`["embedding"]` / `["completion"]`); they are now authoritative, with
+      the name heuristic as the fallback for older servers.
+
 - One test-design bug caught and fixed *in the test itself*, not the
   app: an early streaming-mode CLI test analyzed `access.log` without
   `--no-cache`, silently pre-warming the cache before a later
@@ -557,20 +628,24 @@ Actions run.
   #36 and the README's "Verification status" section).
 
 ## Next steps
-Nothing in the original completion criteria is unwritten. What remains is
-verification against real systems, none of which this sandbox can do:
+Nothing in the original completion criteria is unwritten. The protocol layer
+has now met a real server (convention #37); what remains needs resources this
+sandbox lacks:
 
-1. **Run against a real Ollama and real models** (`qwen2.5:7b` first).
-   Everything AI-related has only ever met a mock transport, including
-   embeddings. Record per-model JSON conformance (how often repair/degraded
-   paths fire) and update the README's "Models" and "Verification status".
+1. **Real language models.** Run `qwen2.5:7b` (and `llama3.2`, `mistral`,
+   `gemma3`) and a real embedding model (`nomic-embed-text`). Measure how
+   often output conforms to the schema versus hitting repair or the degraded
+   fallback, analysis quality, speed and timeout behavior on real hardware.
+   Update the README's "Models" and "Verification status" with the results.
 2. **`docker build` and `docker compose` end to end.** Expect to learn
    something (bind-mount UID 1000 permissions, healthcheck cost, ChromaDB
    wheels on `python:3.12-slim`).
-3. **Push to GitHub and watch the three workflows run.** The action major
-   versions were looked up but their inputs never exercised. When tagging,
-   promote CHANGELOG `[Unreleased]` to the release version first.
-4. Optional: port the headless-browser interactive HTML test into the suite
-   (needs a Chromium install in CI); skip re-embedding unchanged knowledge
-   chunks via a content hash; a Windows Event Log parser; an opt-in
-   recursive directory scan; the optional FastAPI layer.
+3. **Push to GitHub and watch the four workflows run** (lint, tests,
+   real-ollama, release). Action major versions were looked up but their
+   inputs never exercised; the real-ollama install script was rehearsed
+   locally but not on a runner. When tagging, promote CHANGELOG
+   `[Unreleased]` to the release version first.
+4. Optional: port the headless-browser interactive HTML test into the suite;
+   skip re-embedding unchanged knowledge chunks via a content hash; use the
+   a Windows Event Log parser; an opt-in recursive directory
+   scan; the optional FastAPI layer.

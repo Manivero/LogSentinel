@@ -4,7 +4,7 @@ ARGS   ?= --help
 
 .DEFAULT_GOAL := help
 
-.PHONY: help install install-dev lint format test test-cov run \
+.PHONY: help install install-dev lint format test test-cov test-real-ollama run \
         docker-build docker-up docker-down docker-pull-model clean
 
 help: ## Show this help
@@ -30,6 +30,9 @@ test: ## Run the test suite (no coverage)
 
 test-cov: ## Run the test suite with coverage (fails below 85%)
 	$(PYTHON) -m pytest
+
+test-real-ollama: ## Run the opt-in suite against a real `ollama` binary on PATH (private server, toy models)
+	$(PYTHON) -m pytest -m real_ollama --no-cov
 
 run: ## Run the CLI; pass arguments with ARGS="analyze logs/auth.log"
 	$(PYTHON) main.py $(ARGS)

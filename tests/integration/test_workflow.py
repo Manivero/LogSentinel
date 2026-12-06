@@ -14,9 +14,11 @@ import csv
 import io
 import json
 import logging
+import os
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import httpx
@@ -61,6 +63,8 @@ def _wide_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "console", Console(width=200))
     monkeypatch.setattr(main, "error_console", Console(stderr=True, width=200))
     monkeypatch.setenv("COLUMNS", "200")
+    # Disable Typer styling in usage-error output.
+    monkeypatch.setenv("NO_COLOR", "1")
 
 
 @pytest.fixture
@@ -90,26 +94,35 @@ def _mock_handler(  # type: ignore[no-untyped-def]
     generate_response: str = AI_RESPONSE,
     model_name: str = "qwen2.5:7b",
     version: str = "0.23.1",
+    model_names: list[str] | None = None,
+    capabilities: dict[str, list[str]] | None = None,
 ):
     def handler(request: httpx.Request) -> httpx.Response:
         call_log.append(request.url.path)
         if request.url.path == "/api/version":
             return httpx.Response(200, json={"version": version})
         if request.url.path == "/api/tags":
+            names = [model_name] if model_names is None else model_names
             return httpx.Response(
                 200,
                 json={
                     "models": [
                         {
-                            "name": model_name,
-                            "model": model_name,
+                            "name": name,
+                            "model": name,
                             "size": 4_000_000_000,
                             "details": {
                                 "family": "qwen2",
                                 "parameter_size": "7.6B",
                                 "quantization_level": "Q4",
                             },
+                            **(
+                                {"capabilities": capabilities[name]}
+                                if capabilities and name in capabilities
+                                else {}
+                            ),
                         }
+                        for name in names
                     ]
                 },
             )
@@ -434,6 +447,154 @@ class TestCLIWithMockedHealthyOllama:
         assert "Benchmark Results" in result.stdout
 
 
+class TestNothingToAnalyzeWith:
+    """A reachable Ollama that cannot generate text is not "ready". Found by
+    running `check` against a real server with no models installed, where it
+    said "healthy and ready" although `analyze` would fail."""
+
+    @pytest.mark.parametrize(
+        ("installed", "expected"),
+        [
+            ([], "no models are installed"),
+            (["nomic-embed-text"], "only embedding models are installed"),
+        ],
+    )
+    def test_check_is_not_ready_without_a_generation_model(
+        self,
+        runner: CliRunner,
+        isolated_config_file: Path,
+        installed: list[str],
+        expected: str,
+    ) -> None:
+        with _patch_ollama([], model_names=installed):
+            result = runner.invoke(main.app, ["--config", str(isolated_config_file), "check"])
+        text = " ".join(result.output.split())
+        assert result.exit_code == 1
+        assert expected in text
+        assert "ollama pull qwen2.5:7b" in text
+        assert "healthy and ready" not in text
+
+    @pytest.mark.parametrize("installed", [[], ["nomic-embed-text"]])
+    def test_analyze_explains_instead_of_printing_a_blank_line(
+        self, runner: CliRunner, isolated_config_file: Path, installed: list[str]
+    ) -> None:
+        with _patch_ollama([], model_names=installed):
+            result = runner.invoke(
+                main.app,
+                ["--config", str(isolated_config_file), "analyze", str(FIXTURES / "syslog")],
+            )
+        text = " ".join(result.output.split())
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)  # a clean error, not a traceback
+        assert "ollama pull qwen2.5:7b" in text
+
+    def test_an_embedding_model_alongside_a_generation_model_is_still_ready(
+        self, runner: CliRunner, isolated_config_file: Path
+    ) -> None:
+        with _patch_ollama([], model_names=["qwen2.5:7b", "nomic-embed-text"]):
+            result = runner.invoke(main.app, ["--config", str(isolated_config_file), "check"])
+        assert result.exit_code == 0, result.output
+        assert "healthy and ready" in " ".join(result.output.split())
+
+
+class TestTagAwareModelNamesEndToEnd:
+    def test_model_flag_without_a_tag_finds_the_installed_latest(
+        self, runner: CliRunner, isolated_config_file: Path
+    ) -> None:
+        with _patch_ollama([], model_names=["toy:latest"]):
+            result = runner.invoke(
+                main.app,
+                [
+                    "--config",
+                    str(isolated_config_file),
+                    "analyze",
+                    str(FIXTURES / "syslog"),
+                    "--model",
+                    "toy",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert "Using model: toy:latest" in " ".join(result.output.split())
+
+
+class TestModelThatCannotProduceTheSchema:
+    """A real run against a model whose output never matched the schema
+    crashed with a traceback (the degraded path itself raised) and, before
+    that, flooded the console with multi-line pydantic dumps."""
+
+    def test_run_completes_with_degraded_findings_and_a_readable_console(
+        self, runner: CliRunner, isolated_config_file: Path, tmp_path: Path
+    ) -> None:
+        prefix = tmp_path / "report"
+        with _patch_ollama([], generate_response="{}"):
+            result = runner.invoke(
+                main.app,
+                [
+                    "--config",
+                    str(isolated_config_file),
+                    "analyze",
+                    str(FIXTURES / "auth.log"),
+                    "--no-stream",
+                    "--no-cache",
+                    "--output",
+                    str(prefix),
+                    "--format",
+                    "json,md",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        assert result.exception is None
+        text = result.output.lower()
+        assert "traceback" not in text
+        assert "validation error" not in text
+        assert "pydantic" not in text
+        assert "(degraded)" in text
+        assert len(result.output) < 30_000  # a readable report, not a wall of dumps
+
+        events = json.loads(prefix.with_suffix(".json").read_text())["events"]
+        ai_events = [e for e in events if e["source_type"] == "ai_analysis"]
+        assert ai_events
+        assert all(e["degraded"] for e in ai_events)
+        assert all(len(e["msg"]) <= 2000 for e in ai_events)
+
+
+class TestEmbeddingModelsWithoutEmbedInTheirName:
+    """Found against a real server: with only `aila-toy-vec` (capabilities
+    ["embedding"]) installed, `check` said "healthy and ready" and the
+    analyzer would have been given the embedder to generate with."""
+
+    def test_check_is_not_ready_with_only_such_an_embedder(
+        self, runner: CliRunner, isolated_config_file: Path
+    ) -> None:
+        with _patch_ollama(
+            [], model_names=["all-minilm:latest"], capabilities={"all-minilm:latest": ["embedding"]}
+        ):
+            result = runner.invoke(main.app, ["--config", str(isolated_config_file), "check"])
+        text = " ".join(result.output.split())
+        assert result.exit_code == 1
+        assert "only embedding models are installed" in text
+        assert "healthy and ready" not in text
+
+    def test_models_labels_it_as_an_embedding_model(
+        self, runner: CliRunner, isolated_config_file: Path
+    ) -> None:
+        with _patch_ollama(
+            [],
+            model_names=["all-minilm:latest", "llama3.2:latest"],
+            capabilities={"all-minilm:latest": ["embedding"], "llama3.2:latest": ["completion"]},
+        ):
+            result = runner.invoke(main.app, ["--config", str(isolated_config_file), "models"])
+        # Table rows look like: │ name │ family │ params │ quant │ size │ type │
+        rows = {
+            cells[0]: cells[-1]
+            for line in result.output.splitlines()
+            if line.strip().startswith("│")
+            and (cells := [c.strip() for c in line.strip().strip("│").split("│")])
+        }
+        assert rows["all-minilm:latest"] == "Embedding"
+        assert rows["llama3.2:latest"] == "Generation"
+
+
 class TestMissingModelGuidance:
     """`--model` naming an uninstalled model tells the user how to get it."""
 
@@ -581,7 +742,11 @@ class TestLoggingConfiguration:
 HOSTILE_MARKUP = "[link=http://evil.example]CLICKME[/link] [bold red]LOUD[/bold red] [/nonexistent]"
 HOSTILE_ESCAPES = "before\x1b[31mINJECTED\x1b[0m\x1b]0;PWNED-TITLE\x07after"
 # No "/" here: a filename cannot contain one.
-HOSTILE_FILENAME = "evil[bold red]\x1b]0;PWNED\x07 [client 9.9.9.9].log"
+HOSTILE_FILENAME = (
+    "evil[bold red] [client 9.9.9.9].log"
+    if os.name == "nt"
+    else "evil[bold red]\x1b]0;PWNED\x07 [client 9.9.9.9].log"
+)
 HOSTILE_AI_RESPONSE = json.dumps(
     {
         "severity": "HIGH",
@@ -597,7 +762,7 @@ HOSTILE_AI_RESPONSE = json.dumps(
 )
 
 
-def _patch_ollama(call_log: list[str], **handler_kwargs: str):  # type: ignore[no-untyped-def]
+def _patch_ollama(call_log: list[str], **handler_kwargs: Any):  # type: ignore[no-untyped-def]
     def patched_new_client(self: OllamaClient) -> httpx.AsyncClient:
         return httpx.AsyncClient(
             base_url=self.base_url,
@@ -691,7 +856,8 @@ class TestHostileContentEndToEnd:
     def test_error_messages_that_echo_hostile_paths(
         self, runner: CliRunner, isolated_config_file: Path
     ) -> None:
-        hostile = "/nonexistent/[/x]\x1b[31m [client 1.2.3.4]"
+        # Use a path valid on both Windows and POSIX.
+        hostile = f"{os.sep}nonexistent[bold red]LOUD [client 1.2.3.4]{HOSTILE_ESCAPES}"
         # path-not-found warning, then "no log files found"
         result = runner.invoke(
             main.app, ["--config", str(isolated_config_file), "analyze", hostile]
@@ -699,7 +865,7 @@ class TestHostileContentEndToEnd:
         assert result.exit_code == 1
         assert isinstance(result.exception, SystemExit)  # a clean exit, not a crash
         assert "\x1b" not in result.output
-        assert "[/x]" in self._squash(result.output)
+        assert "[bold red]LOUD" in self._squash(result.output)
 
         # configuration error that echoes the --config path
         result = runner.invoke(main.app, ["--config", hostile, "cache-stats"])

@@ -596,6 +596,13 @@ def check(ctx: typer.Context) -> None:
                 terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
             )
             raise typer.Exit(code=1)
+        if not ollama_manager.has_generation_model(health):
+            # Reachable but unable to analyze anything: say so, and fail like
+            # `analyze` would, rather than claiming to be ready.
+            console.print(
+                terminal_safe(ollama_manager.format_installation_guidance(health, cfg.ollama))
+            )
+            raise typer.Exit(code=1)
         console.print("[bold green]Ollama is healthy and ready.[/bold green]")
 
     _run_async(_run())

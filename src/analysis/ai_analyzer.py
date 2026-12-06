@@ -30,7 +30,7 @@ from src.analysis.repair import build_degraded_result, repair_and_validate
 from src.core.exceptions import JSONRepairError, OllamaConnectionError, OllamaError
 from src.core.models import AnalysisRecord, CrossLogContext, LogEntry
 from src.core.schemas import AI_RESPONSE_SCHEMA_VERSION
-from src.ollama.client import OllamaClient
+from src.ollama.client import GenerationStats, OllamaClient
 from src.ollama.streaming import consume_stream
 from src.utils.concurrency import bounded_gather
 from src.utils.logger import get_logger
@@ -156,35 +156,50 @@ class AIAnalyzer:
         attempts = self._settings.max_retries_on_repair_failure + 1
         last_raw_response = ""
         last_error = "unknown error"
+        # Token counts as reported by the server, summed over every attempt:
+        # a retry after an unusable answer is real work the model did.
+        prompt_tokens = 0
+        completion_tokens = 0
+        counts_reported = False
 
         for attempt in range(attempts):
+            stats = GenerationStats()
             try:
-                raw = await self._generate(prompt.system, prompt.user)
+                raw = await self._generate(prompt.system, prompt.user, stats)
             except OllamaError as exc:
-                last_error = str(exc)
-                logger.warning(
+                # `message` is the short human text; `str(exc)` also appends the
+                # details, which can be long. Failed attempts are INFO: the
+                # one WARNING per entry is emitted below if every attempt fails.
+                last_error = exc.message
+                logger.info(
                     "Ollama request failed for entry at %s:%d (attempt %d/%d): %s",
                     entry.source_file,
                     entry.line_number,
                     attempt + 1,
                     attempts,
-                    exc,
+                    exc.message,
                 )
+                logger.debug("Full error detail: %s", exc)
                 continue
 
             last_raw_response = raw
+            if stats.completion_tokens is not None:
+                counts_reported = True
+                completion_tokens += stats.completion_tokens
+                prompt_tokens += stats.prompt_tokens or 0
             try:
                 result = repair_and_validate(raw)
             except JSONRepairError as exc:
-                last_error = str(exc)
-                logger.warning(
-                    "JSON repair failed for entry at %s:%d (attempt %d/%d): %s",
+                last_error = exc.message
+                logger.info(
+                    "AI response unusable for entry at %s:%d (attempt %d/%d): %s",
                     entry.source_file,
                     entry.line_number,
                     attempt + 1,
                     attempts,
-                    exc,
+                    exc.message,
                 )
+                logger.debug("Full repair failure detail: %s", exc)
                 continue
 
             return AnalysisRecord(
@@ -197,11 +212,13 @@ class AIAnalyzer:
                 from_cache=False,
                 degraded=False,
                 knowledge_context_used=knowledge_context is not None,
+                prompt_tokens=prompt_tokens if counts_reported else None,
+                completion_tokens=completion_tokens if counts_reported else None,
             )
 
-        logger.error(
-            "Analysis failed for entry at %s:%d after %d attempt(s); returning a "
-            "degraded result: %s",
+        logger.warning(
+            "Analysis unavailable for entry at %s:%d after %d attempt(s) "
+            "(reported as degraded): %s",
             entry.source_file,
             entry.line_number,
             attempts,
@@ -220,9 +237,11 @@ class AIAnalyzer:
             from_cache=False,
             degraded=True,
             knowledge_context_used=knowledge_context is not None,
+            prompt_tokens=prompt_tokens if counts_reported else None,
+            completion_tokens=completion_tokens if counts_reported else None,
         )
 
-    async def _generate(self, system: str, user: str) -> str:
+    async def _generate(self, system: str, user: str, stats: GenerationStats) -> str:
         """Run one generation, branching on streaming vs non-streaming.
 
         Both paths converge on plain text so the repair/validation logic
@@ -230,6 +249,7 @@ class AIAnalyzer:
         is interrupted with no usable output at all is treated as a
         connection failure (raises `OllamaConnectionError`), so it flows
         through the same retry loop as any other transient Ollama error.
+        `stats` is filled with the server-reported token counts.
         """
         if not self._settings.stream:
             return await self._client.generate(
@@ -237,6 +257,7 @@ class AIAnalyzer:
                 prompt=user,
                 system=system,
                 response_format="json",
+                stats=stats,
             )
 
         chunks = self._client.generate_stream(
@@ -244,6 +265,7 @@ class AIAnalyzer:
             prompt=user,
             system=system,
             response_format="json",
+            stats=stats,
         )
         stream_result = await consume_stream(chunks, live_render=self._settings.live_render)
         if not stream_result.text:

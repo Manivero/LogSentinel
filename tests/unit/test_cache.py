@@ -8,6 +8,13 @@ from src.analysis.cache import ResponseCache, compute_cache_key
 from src.core.models import AIAnalysisResult, AnalysisRecord, Severity
 
 
+def _blocked_child_path(tmp_path: Path, name: str) -> Path:
+    """Return a child path whose parent is a regular file, not a directory."""
+    parent_file = tmp_path / f"{name}-parent-file"
+    parent_file.write_text("not a directory", encoding="utf-8")
+    return parent_file / "child"
+
+
 def make_record() -> AnalysisRecord:
     return AnalysisRecord(
         result=AIAnalysisResult(
@@ -107,33 +114,33 @@ class TestResponseCache:
         assert cache.get("key1") is None
         cache.close()
 
-    def test_disabled_on_unwritable_directory(self) -> None:
+    def test_disabled_on_unwritable_directory(self, tmp_path: Path) -> None:
         cache = ResponseCache(
-            Path("/proc/this_should_not_be_writable/cache"),
+            _blocked_child_path(tmp_path, "blocked"),
             ttl_seconds=3600,
             size_limit_bytes=1000,
         )
         assert cache.enabled is False
 
-    def test_get_on_disabled_cache_returns_none_not_raises(self) -> None:
+    def test_get_on_disabled_cache_returns_none_not_raises(self, tmp_path: Path) -> None:
         cache = ResponseCache(
-            Path("/proc/this_should_not_be_writable/cache"),
+            _blocked_child_path(tmp_path, "blocked"),
             ttl_seconds=3600,
             size_limit_bytes=1000,
         )
         assert cache.get("anything") is None
 
-    def test_set_on_disabled_cache_is_silent_noop(self) -> None:
+    def test_set_on_disabled_cache_is_silent_noop(self, tmp_path: Path) -> None:
         cache = ResponseCache(
-            Path("/proc/this_should_not_be_writable/cache"),
+            _blocked_child_path(tmp_path, "blocked"),
             ttl_seconds=3600,
             size_limit_bytes=1000,
         )
         cache.set("anything", make_record())  # must not raise
 
-    def test_stats_model_works_when_disabled(self) -> None:
+    def test_stats_model_works_when_disabled(self, tmp_path: Path) -> None:
         cache = ResponseCache(
-            Path("/proc/this_should_not_be_writable/cache"),
+            _blocked_child_path(tmp_path, "blocked"),
             ttl_seconds=3600,
             size_limit_bytes=1000,
         )

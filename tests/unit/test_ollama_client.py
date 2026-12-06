@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -16,7 +17,7 @@ from src.core.exceptions import (
 from src.core.models import ModelInfo, OllamaHealthStatus
 from src.ollama import health as ollama_health
 from src.ollama import manager as ollama_manager
-from src.ollama.client import OllamaClient
+from src.ollama.client import GenerationStats, OllamaClient
 from tests.conftest import UNREACHABLE_OLLAMA_URL, make_ollama_mock_transport
 
 
@@ -213,3 +214,289 @@ class TestModelSelection:
         health = self._health([ModelInfo(name="qwen2.5:7b")])
         cfg = OllamaConfig()
         assert ollama_manager.select_embedding_model(health, cfg) is None
+
+
+class TestInstallationGuidance:
+    @staticmethod
+    def _health(models: list[ModelInfo]) -> OllamaHealthStatus:
+        return OllamaHealthStatus(
+            installed=True, server_running=True, base_url="http://x", models=models
+        )
+
+    def test_no_models(self) -> None:
+        text = ollama_manager.format_installation_guidance(self._health([]), OllamaConfig())
+        assert "no models are installed" in text
+        assert "ollama pull qwen2.5:7b" in text
+
+    def test_embedding_only_is_not_treated_as_having_a_model(self) -> None:
+        health = self._health([ModelInfo(name="nomic-embed-text")])
+        text = ollama_manager.format_installation_guidance(health, OllamaConfig())
+        assert "only embedding models are installed" in text
+        assert not ollama_manager.has_generation_model(health)
+
+    def test_generation_model_present_needs_no_guidance(self) -> None:
+        health = self._health([ModelInfo(name="llama3.2"), ModelInfo(name="nomic-embed-text")])
+        assert ollama_manager.format_installation_guidance(health, OllamaConfig()) == ""
+        assert ollama_manager.has_generation_model(health)
+
+
+class TestTagAwareModelNames:
+    """Ollama treats `llama3.2` as `llama3.2:latest` and always reports
+    installed models with the tag. These tests use real-world installed
+    names; the original tests used identical strings on both sides, so a
+    real server's `llama3.2:latest` was never matched by `--model llama3.2`
+    or by the (tagless) default preference list. Found by running the CLI
+    against a real Ollama."""
+
+    @staticmethod
+    def _health(*names: str) -> OllamaHealthStatus:
+        return OllamaHealthStatus(
+            installed=True,
+            server_running=True,
+            base_url="http://x",
+            models=[ModelInfo(name=name) for name in names],
+        )
+
+    @pytest.mark.parametrize(
+        ("name", "canonical"),
+        [
+            ("llama3.2", "llama3.2:latest"),
+            ("llama3.2:latest", "llama3.2:latest"),
+            ("qwen2.5:7b", "qwen2.5:7b"),
+            ("user/model", "user/model:latest"),
+            ("host:5000/ns/model", "host:5000/ns/model:latest"),  # a port is not a tag
+            ("host:5000/ns/model:v2", "host:5000/ns/model:v2"),
+            ("  mistral  ", "mistral:latest"),
+        ],
+    )
+    def test_canonical_model_name(self, name: str, canonical: str) -> None:
+        assert ollama_manager.canonical_model_name(name) == canonical
+
+    def test_tagless_request_matches_the_latest_tag_and_returns_the_installed_name(self) -> None:
+        name, reason = ollama_manager.select_model(
+            self._health("llama3.2:latest"), OllamaConfig(), requested_model="llama3.2"
+        )
+        assert name == "llama3.2:latest"
+        assert "explicitly requested" in reason
+
+    def test_tagged_request_matches_a_tagless_installed_name(self) -> None:
+        name, _ = ollama_manager.select_model(
+            self._health("mistral"), OllamaConfig(), requested_model="mistral:latest"
+        )
+        assert name == "mistral"
+
+    def test_default_preference_list_matches_real_installed_names(self) -> None:
+        # The shipped preference list is `qwen2.5:7b, qwen2.5:14b, llama3.2, mistral, gemma3`.
+        name, reason = ollama_manager.select_model(
+            self._health("mistral:latest", "gemma3:latest"), OllamaConfig()
+        )
+        assert name == "mistral:latest"
+        assert "preference list" in reason  # a real match, not the any-model fallback
+
+    def test_configured_default_model_matches_without_a_tag(self) -> None:
+        name, reason = ollama_manager.select_model(
+            self._health("phi3:latest", "llama3.2:latest"), OllamaConfig(default_model="phi3")
+        )
+        assert name == "phi3:latest"
+        assert reason == "configured default_model"
+
+    @pytest.mark.parametrize(
+        ("installed", "requested"),
+        [
+            ("qwen2.5:7b", "qwen2.5:14b"),  # a different tag is a different model
+            ("qwen2.5:7b", "qwen2.5"),  # bare means :latest, which is not :7b
+            ("llama3.2:latest", "llama3.1"),
+        ],
+    )
+    def test_a_different_model_or_tag_is_still_not_found(
+        self, installed: str, requested: str
+    ) -> None:
+        with pytest.raises(ModelNotFoundError):
+            ollama_manager.select_model(
+                self._health(installed), OllamaConfig(), requested_model=requested
+            )
+
+    def test_embedding_model_matches_without_a_tag(self) -> None:
+        health = self._health("llama3.2:latest", "nomic-embed-text:latest")
+        assert ollama_manager.select_embedding_model(health, OllamaConfig()) == (
+            "nomic-embed-text:latest"
+        )
+
+
+class TestGenerationStats:
+    """Token counts reported by the server are surfaced through an optional
+    out-parameter (real servers send `eval_count` / `prompt_eval_count`)."""
+
+    @staticmethod
+    def _client(handler: object) -> OllamaClient:
+        return OllamaClient(
+            "http://localhost:11434",
+            transport=httpx.MockTransport(handler),  # type: ignore[arg-type]
+            max_retries=0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_counts_are_captured(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={"response": "hi", "done": True, "prompt_eval_count": 12, "eval_count": 34},
+            )
+
+        stats = GenerationStats()
+        await self._client(handler).generate(model="m", prompt="p", stats=stats)
+        assert (stats.prompt_tokens, stats.completion_tokens) == (12, 34)
+
+    @pytest.mark.asyncio
+    async def test_streaming_counts_come_from_the_final_chunk_only(self) -> None:
+        lines = [
+            json.dumps({"response": "a", "done": False}),
+            json.dumps({"response": "b", "done": False, "eval_count": 999}),  # not final: ignored
+            json.dumps({"response": "", "done": True, "prompt_eval_count": 5, "eval_count": 7}),
+        ]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content="\n".join(lines) + "\n")
+
+        stats = GenerationStats()
+        chunks = [
+            c
+            async for c in self._client(handler).generate_stream(model="m", prompt="p", stats=stats)
+        ]
+        assert "".join(chunks) == "ab"
+        assert (stats.prompt_tokens, stats.completion_tokens) == (5, 7)
+
+    @pytest.mark.asyncio
+    async def test_a_stream_cut_off_before_its_final_chunk_reports_nothing(self) -> None:
+        lines = [json.dumps({"response": "a", "done": False, "eval_count": 3})]
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content="\n".join(lines) + "\n")
+
+        stats = GenerationStats()
+        _ = [
+            c
+            async for c in self._client(handler).generate_stream(model="m", prompt="p", stats=stats)
+        ]
+        assert stats == GenerationStats()
+
+    @pytest.mark.asyncio
+    async def test_a_server_that_reports_no_counts_leaves_them_unset(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"response": "hi", "done": True})
+
+        stats = GenerationStats()
+        await self._client(handler).generate(model="m", prompt="p", stats=stats)
+        assert stats == GenerationStats()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bogus", [-1, True, "12", 1.5, None, [7]])
+    async def test_untrusted_values_are_never_taken_as_counts(self, bogus: object) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "response": "hi",
+                    "done": True,
+                    "prompt_eval_count": bogus,
+                    "eval_count": bogus,
+                },
+            )
+
+        stats = GenerationStats()
+        await self._client(handler).generate(model="m", prompt="p", stats=stats)
+        assert stats == GenerationStats()
+
+    @pytest.mark.asyncio
+    async def test_a_zero_count_is_a_real_count(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200, json={"response": "", "done": True, "prompt_eval_count": 0, "eval_count": 0}
+            )
+
+        stats = GenerationStats()
+        await self._client(handler).generate(model="m", prompt="p", stats=stats)
+        assert (stats.prompt_tokens, stats.completion_tokens) == (0, 0)
+
+    @pytest.mark.asyncio
+    async def test_stats_are_optional(self) -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"response": "hi", "done": True, "eval_count": 3})
+
+        assert await self._client(handler).generate(model="m", prompt="p") == "hi"
+
+
+class TestCapabilityBasedClassification:
+    """A real server reports what each model can do. Names are a poor guide:
+    `all-minilm` and `bge-m3` are embedding models without "embed" in their
+    name, and were offered to the analyzer as generation models."""
+
+    @pytest.mark.parametrize(
+        ("name", "capabilities", "expected"),
+        [
+            ("all-minilm:latest", ["embedding"], True),  # no "embed" in the name
+            ("bge-m3:latest", ["embedding"], True),
+            ("embed-helper:latest", ["completion"], False),  # "embed" in the name, but it generates
+            ("odd:latest", ["completion", "embedding"], False),  # can generate: not embedding-only
+            ("llama3.2:latest", ["completion", "tools"], False),
+            ("nomic-embed-text:latest", None, True),  # older server: name heuristic
+            ("llama3.2:latest", None, False),
+            ("nomic-embed-text:latest", [], True),  # an empty list says nothing: heuristic
+        ],
+    )
+    def test_classification(
+        self, name: str, capabilities: list[str] | None, expected: bool
+    ) -> None:
+        assert ModelInfo(name=name, capabilities=capabilities).is_embedding_model is expected
+
+    @pytest.mark.asyncio
+    async def test_the_client_reads_capabilities_from_the_tags_response(self) -> None:
+        models: list[dict[str, Any]] = [
+            {"name": "all-minilm:latest", "capabilities": ["embedding"]},
+            {"name": "llama3.2:latest", "capabilities": ["completion", "tools"]},
+            {"name": "old:latest"},  # an older server reports none
+            {"name": "junk:latest", "capabilities": "embedding"},  # not a list: ignored
+            {"name": "junk2:latest", "capabilities": [1, 2]},  # not strings: ignored
+        ]
+        client = OllamaClient(
+            "http://localhost:11434", transport=make_ollama_mock_transport(models=models)
+        )
+        by_name = {m.name: m for m in await client.list_models()}
+        assert by_name["all-minilm:latest"].capabilities == ["embedding"]
+        assert by_name["llama3.2:latest"].capabilities == ["completion", "tools"]
+        assert by_name["old:latest"].capabilities is None
+        assert by_name["junk:latest"].capabilities is None
+        assert by_name["junk2:latest"].capabilities is None
+
+    @staticmethod
+    def _health(*models: ModelInfo) -> OllamaHealthStatus:
+        return OllamaHealthStatus(
+            installed=True, server_running=True, base_url="http://x", models=list(models)
+        )
+
+    def test_an_embedding_model_without_embed_in_its_name_is_never_used_for_analysis(self) -> None:
+        minilm = ModelInfo(name="all-minilm:latest", capabilities=["embedding"])
+        health = self._health(minilm)
+        assert not ollama_manager.has_generation_model(health)
+        with pytest.raises(NoModelsAvailableError):
+            ollama_manager.select_model(health, OllamaConfig())
+        assert "only embedding models are installed" in ollama_manager.format_installation_guidance(
+            health, OllamaConfig()
+        )
+
+    def test_a_generation_model_is_chosen_over_such_an_embedder(self) -> None:
+        health = self._health(
+            ModelInfo(name="all-minilm:latest", capabilities=["embedding"]),
+            ModelInfo(name="llama3.2:latest", capabilities=["completion"]),
+        )
+        chosen, _ = ollama_manager.select_model(health, OllamaConfig(model_preference=[]))
+        assert chosen == "llama3.2:latest"
+
+    def test_such_an_embedder_is_found_for_embeddings_when_the_configured_one_is_absent(
+        self,
+    ) -> None:
+        health = self._health(
+            ModelInfo(name="all-minilm:latest", capabilities=["embedding"]),
+            ModelInfo(name="llama3.2:latest", capabilities=["completion"]),
+        )
+        assert ollama_manager.select_embedding_model(health, OllamaConfig()) == "all-minilm:latest"

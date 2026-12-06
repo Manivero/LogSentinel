@@ -7,11 +7,14 @@ calls for what happened during it) and computes derived rates
 never incrementally, since a stage's duration is only fully known once
 its `with` block exits.
 
-Token counts are approximated from response text length (chars / 4),
-matching the same heuristic `src.ollama.streaming.StreamResult` uses for
-live streaming metrics — Ollama does not report exact per-request token
-counts in a model-agnostic way, so an approximation keeps this feature
-useful without hardcoding any particular model's tokenizer.
+Token counts are the ones the model server reports (Ollama's `eval_count`
+and `prompt_eval_count`), carried on each `AnalysisRecord` and summed over
+every attempt. Results served from the cache add nothing: no generation
+happened in this run. Only if a server reports no counts does a total fall
+back to a rough estimate from the result text (chars / 4), and
+`AIMetrics.tokens_estimated` then says so. (This module once estimated
+unconditionally, on the mistaken premise that Ollama reports no counts; it
+does, as running against a real server showed.)
 """
 
 from __future__ import annotations
@@ -83,8 +86,22 @@ class MetricsCollector:
         self._metrics.ai.requests_made += 1
         if record.degraded:
             self._metrics.ai.degraded_results += 1
-        approx_tokens = max(1, len(record.result.detailed_analysis + record.result.summary) // 4)
-        self._metrics.ai.tokens_generated += approx_tokens
+        if record.from_cache:
+            return  # served from the cache: the model generated nothing in this run
+        ai = self._metrics.ai
+        if record.completion_tokens is not None:
+            ai.tokens_generated += record.completion_tokens
+            ai.prompt_tokens += record.prompt_tokens or 0
+            return
+        # The server reported no counts. Estimate from the result text, and
+        # say so. A degraded result has no real text to estimate from, so it
+        # adds nothing (the total is then incomplete, which `tokens_estimated`
+        # also flags).
+        ai.tokens_estimated = True
+        if not record.degraded:
+            ai.tokens_generated += max(
+                1, len(record.result.detailed_analysis + record.result.summary) // 4
+            )
 
     def record_cache_stats(self, cache: ResponseCache) -> None:
         """Copy hit/miss counts from the cache's own authoritative counters.

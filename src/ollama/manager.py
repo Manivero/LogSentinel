@@ -9,7 +9,9 @@ provide the underlying I/O primitives.
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import time
+from collections.abc import Iterable
 
 from src.core.config import OllamaConfig
 from src.core.exceptions import ModelNotFoundError, NoModelsAvailableError
@@ -63,38 +65,104 @@ async def ensure_ready(
     return await check_health(config.host, timeout_seconds=config.connect_timeout_seconds)
 
 
-async def _attempt_autostart(binary_path: str, base_url: str, *, timeout_seconds: float) -> bool:
-    """Launch `ollama serve` in the background and poll until reachable.
+# Handles of servers this process started. They are deliberately retained:
+# it marks them as intentionally detached, and it stops `Popen.__del__` from
+# warning that a subprocess "is still running" when the handle is collected.
+_STARTED_SERVERS: list[subprocess.Popen[bytes]] = []
 
-    Uses `asyncio.create_subprocess_exec` (never a shell) so the event loop
-    is never blocked while spawning the process. The resulting `Process`
-    handle is intentionally discarded: `ollama serve` is meant to keep
-    running as a detached background service outlasting this function,
-    not to be waited on.
+
+def _start_detached(binary_path: str) -> subprocess.Popen[bytes]:
+    """Spawn `ollama serve` in its own session, with no inherited streams."""
+    return subprocess.Popen(  # noqa: S603 - argument list from a PATH-resolved binary, no shell
+        [binary_path, "serve"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _stop_process(process: subprocess.Popen[bytes]) -> None:
+    """Terminate (then, if necessary, kill) a process and reap it."""
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+async def _attempt_autostart(binary_path: str, base_url: str, *, timeout_seconds: float) -> bool:
+    """Launch `ollama serve` as a detached background service and wait for it.
+
+    The server is started with `subprocess.Popen(start_new_session=True)`
+    and NOT through asyncio's subprocess API. asyncio kills a still-running
+    child when its transport is cleaned up at interpreter exit, so a server
+    started that way dies together with the CLI that started it - the
+    opposite of a background service. (Found by running the CLI against a
+    real Ollama; `Popen` has no such cleanup.) Spawning does not block the
+    event loop, and the server is never started through a shell.
+
+    The user is told the PID and how to stop it, since it outlives this
+    command. If the process exits at once, or never becomes reachable
+    within the timeout, nothing is left running.
     """
     try:
-        await asyncio.create_subprocess_exec(
-            binary_path,
-            "serve",
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            stdin=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        process = _start_detached(binary_path)
     except OSError as exc:
         logger.warning("Failed to start Ollama server: %s", exc)
         return False
+    _STARTED_SERVERS.append(process)
 
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        if process.poll() is not None:
+            logger.warning(
+                "`ollama serve` exited immediately (exit code %s); the server was not started.",
+                process.returncode,
+            )
+            return False
         status = await check_health(base_url, timeout_seconds=2.0)
         if status.server_running:
-            logger.info("Ollama server started successfully.")
+            logger.warning(
+                "Started Ollama in the background (pid %d). It keeps running after this "
+                "command exits; stop it with: kill %d",
+                process.pid,
+                process.pid,
+            )
             return True
         await asyncio.sleep(_AUTOSTART_POLL_INTERVAL_SECONDS)
 
-    logger.warning("Ollama server did not become reachable within %.0fs.", timeout_seconds)
+    logger.warning(
+        "Ollama did not become reachable within %.0fs; stopping the process that was started.",
+        timeout_seconds,
+    )
+    await asyncio.to_thread(_stop_process, process)
     return False
+
+
+def canonical_model_name(name: str) -> str:
+    """Ollama's canonical spelling of a model name: a name with no tag means
+    `:latest` (`llama3.2` is `llama3.2:latest`).
+
+    A real server always *reports* installed models with their tag, so
+    comparing a user-supplied or configured name to the installed list as
+    plain strings misses the most common case. Only a tag-less last path
+    segment gets `:latest`, so a registry host's port is not mistaken for a
+    tag (`host:5000/ns/model`).
+    """
+    name = name.strip()
+    return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+
+def _find_installed(name: str, installed_names: Iterable[str]) -> str | None:
+    """The installed model that `name` refers to, spelled as the server
+    reports it, or None."""
+    wanted = canonical_model_name(name)
+    for candidate in installed_names:
+        if canonical_model_name(candidate) == wanted:
+            return candidate
+    return None
 
 
 def select_model(
@@ -123,21 +191,24 @@ def select_model(
     non_embedding_models = [m for m in health.models if not m.is_embedding_model]
 
     if requested_model is not None:
-        if requested_model in installed_names:
-            return requested_model, "explicitly requested via --model"
+        found = _find_installed(requested_model, installed_names)
+        if found is not None:
+            return found, "explicitly requested via --model"
         raise ModelNotFoundError(requested_model, available_models=sorted(installed_names))
 
     if config.default_model is not None:
-        if config.default_model in installed_names:
-            return config.default_model, "configured default_model"
+        found = _find_installed(config.default_model, installed_names)
+        if found is not None:
+            return found, "configured default_model"
         logger.warning(
             "Configured default_model '%s' is not installed; falling back to auto-selection.",
             config.default_model,
         )
 
     for preferred in config.model_preference:
-        if preferred in installed_names:
-            return preferred, f"first available match from preference list ({preferred})"
+        found = _find_installed(preferred, installed_names)
+        if found is not None:
+            return found, f"first available match from preference list ({preferred})"
 
     if non_embedding_models:
         fallback = non_embedding_models[0]
@@ -151,12 +222,21 @@ def select_model(
 
 def select_embedding_model(health: OllamaHealthStatus, config: OllamaConfig) -> str | None:
     """Choose an embedding model for RAG, or None if none is installed."""
-    installed_names = {m.name for m in health.models}
-    if config.embedding_model in installed_names:
-        return config.embedding_model
-    if health.embedding_models:
-        return health.embedding_models[0].name
+    found = _find_installed(config.embedding_model, {m.name for m in health.models})
+    if found is not None:
+        return found
+    # Derived from `models`, like `select_model`, rather than read from the
+    # status's stored `embedding_models` copy, which could disagree with it.
+    embedding_models = [m for m in health.models if m.is_embedding_model]
+    if embedding_models:
+        return embedding_models[0].name
     return None
+
+
+def has_generation_model(health: OllamaHealthStatus) -> bool:
+    """True if at least one installed model can generate text (embedding-only
+    models cannot, and are never selected for analysis)."""
+    return any(not model.is_embedding_model for model in health.models)
 
 
 def format_installation_guidance(health: OllamaHealthStatus, config: OllamaConfig) -> str:
@@ -171,9 +251,12 @@ def format_installation_guidance(health: OllamaHealthStatus, config: OllamaConfi
             f"Ollama is installed but not reachable at {health.base_url}.\n"
             "Start it with: ollama serve"
         )
-    if not health.models:
+    if not has_generation_model(health):
+        # Embedding-only installs (e.g. just nomic-embed-text) cannot analyze
+        # anything: analysis needs a generation model.
+        what = "only embedding models are installed" if health.models else "no models are installed"
         return (
-            "Ollama is running but no models are installed.\n"
+            f"Ollama is running but {what}.\n"
             f"Pull a recommended model with: ollama pull {config.model_preference[0]}"
         )
     return ""

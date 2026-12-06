@@ -167,6 +167,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A missing `--model` now prints the `ollama pull` command and the list of
   installed models.
 
+- An opt-in suite, `tests/real_ollama/` (`make test-real-ollama`, or
+  `pytest -m real_ollama --no-cov`), that runs the client, the pipeline and the
+  CLI against a **real `ollama` binary**: a private server per run (own port,
+  model directory and `HOME`) with two tiny randomly-initialised toy models
+  generated locally by `gguf` (nothing is downloaded). Also a
+  `real-ollama.yml` workflow (on demand, and on pull requests touching the
+  code that talks to Ollama) that installs a checksum-verified Ollama release.
+  Dev extra gains `gguf`.
+- `ollama_manager.has_generation_model()` and `canonical_model_name()`.
+
 ### Changed
 - `logging.level` / `json_logs` / `log_file` from the config are now applied;
   `--log-level` overrides them for a run. The built-in default level is
@@ -176,6 +186,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   random UUID.
 - `--log-format` accepts only formats that a registered parser produces
   (previously also `windows_event`, `nginx_access`, `unknown`).
+- `check` now exits with `1` and prints guidance when no *generation* model is
+  installed (embedding-only counts as none), instead of saying "healthy and
+  ready". The same guidance fixes the blank line `analyze` printed for an
+  embedding-only install.
+- A degraded AI result is now reported with a single concise `WARNING` per
+  entry (failed attempts are `INFO`; full detail is `DEBUG`) instead of
+  multi-line validation dumps at `WARNING`/`ERROR`.
+- `--auto-start-ollama` now prints the server's PID and how to stop it, since
+  the server keeps running after the command exits.
+- `knowledge.chunk_size` is limited to 8000 (the chunk model's own limit).
+- The performance table's "Tokens generated" and "Tokens/sec" now use the token
+  counts the model server reports (`eval_count`), summed over every attempt,
+  and a "Prompt tokens" row is added. Cache hits add no tokens. If a server
+  reports no counts, the figures fall back to a rough estimate and are shown
+  as `~N (estimated)`. `GenerationStats` (an optional out-parameter of
+  `OllamaClient.generate` / `generate_stream`) carries the counts, and
+  `AnalysisRecord.prompt_tokens` / `completion_tokens` - fields that existed
+  but were never filled - now hold them.
+
+- `ModelInfo` carries the `capabilities` the server reports for each model, and
+  `is_embedding_model` uses them when present (name heuristic otherwise).
+  `select_embedding_model` now derives its candidates from `models`, as
+  `select_model` does, instead of a stored duplicate list.
 
 ### Security
 - ChromaDB telemetry is disabled *and* its client replaced with a no-op.
@@ -244,3 +277,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ADR-0002 named the wrong flag (`--format` for `--log-format`); ADR-0003's
   claims about idempotent indexing and telemetry were corrected (see its
   revision history).
+- **`--auto-start-ollama` started a server that died with the CLI.** It was
+  launched through asyncio's subprocess API, which kills a still-running child
+  when the interpreter exits, contradicting the documented "detached
+  background service". It now uses a detached `Popen`; a process that exits
+  at once fails fast, and one that never becomes reachable is stopped.
+- **Model names were compared as exact strings.** A real server reports
+  `llama3.2:latest`, so `--model llama3.2`, `ollama.default_model`, the
+  embedding model and the tag-less default preference list (`llama3.2`,
+  `mistral`, `gemma3`) never matched an installed model. A bare name now means
+  `:latest`, as in Ollama.
+- **The degraded-result path crashed on a real model's output.** Its
+  explanation embedded the full pydantic error dump, overflowing the
+  2000-character `detailed_analysis` limit, so a model that could not produce
+  the schema raised a `ValidationError` and aborted the whole run. The result
+  is now bounded by construction, failure reasons are one short line, and
+  exception details are truncated.
+- `knowledge.chunk_size` above 8000 crashed indexing with a `ValidationError`;
+  it is now rejected at config load and clamped in the source.
+- `check` reported "healthy and ready" with no generation model installed.
+- **Embedding models without "embed" in their name were treated as generation
+  models.** Classification was name-only, so a model such as `all-minilm` or
+  `bge-m3` was offered to the analyzer (and chosen by the any-model fallback),
+  and `check` reported "healthy and ready" with only such a model installed.
+  The server's reported capabilities are now authoritative.
+- **Token metrics were fiction.** "Tokens generated" and "Tokens/sec" were
+  `len(result text) // 4`, shown as exact, on the mistaken premise (written into
+  two docstrings) that Ollama reports no token counts. For a degraded result it
+  was the length of the placeholder sentence, and cache hits were counted as
+  generated. Ollama reports exact counts; they are now used.
+- The opt-in `tests/real_ollama` package no longer breaks collection of the
+  ordinary test suite when `gguf` is not installed (it skips instead).

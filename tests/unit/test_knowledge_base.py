@@ -15,7 +15,7 @@ from chromadb.telemetry.product import ProductTelemetryClient
 
 from src.core.config import AppConfig
 from src.core.exceptions import KnowledgeBaseError, VectorStoreError
-from src.core.models import KnowledgeChunk
+from src.core.models import KNOWLEDGE_CHUNK_MAX_CHARS, KnowledgeChunk
 from src.knowledge.base import KnowledgeSource
 from src.knowledge.embeddings import chunk_text
 from src.knowledge.retriever import KnowledgeBase
@@ -25,6 +25,13 @@ from src.knowledge.sources.owasp import OwaspSource
 from src.knowledge.sources.sigma_rules import SigmaRulesSource
 from src.knowledge.vector_store import VectorStore
 from src.ollama.client import OllamaClient
+
+
+def _blocked_child_path(tmp_path: Path, name: str) -> Path:
+    """Return a child path whose parent is a regular file, not a directory."""
+    parent_file = tmp_path / f"{name}-parent-file"
+    parent_file.write_text("not a directory", encoding="utf-8")
+    return parent_file / "child"
 
 
 class TestBundledSources:
@@ -82,6 +89,16 @@ class TestCustomDirectorySource:
             source.load()
 
 
+class TestOversizedChunkSize:
+    def test_an_oversized_chunk_size_is_clamped_instead_of_crashing(self, tmp_path: Path) -> None:
+        # chunk_size is clamped at load time even if the config check is bypassed.
+        (tmp_path / "big.md").write_text("word " * 2400)  # one 12,000-character paragraph
+        source = CustomDirectorySource(tmp_path, chunk_size=10_000, chunk_overlap=0)
+        chunks = source.load()
+        assert len(chunks) >= 2
+        assert all(len(c.text) <= KNOWLEDGE_CHUNK_MAX_CHARS for c in chunks)
+
+
 class TestVectorStore:
     def test_upsert_and_query(self, tmp_path: Path) -> None:
         store = VectorStore(tmp_path / "vs")
@@ -128,8 +145,8 @@ class TestVectorStore:
         store.reset()
         assert store.count() == 0
 
-    def test_disabled_on_unwritable_directory(self) -> None:
-        store = VectorStore(Path("/proc/cannot_write/vs"))
+    def test_disabled_on_unwritable_directory(self, tmp_path: Path) -> None:
+        store = VectorStore(_blocked_child_path(tmp_path, "vector-store"))
         assert store.enabled is False
         assert store.count() == 0
         assert store.query([1.0], top_k=5) == []
@@ -209,10 +226,13 @@ class TestKnowledgeBaseFacade:
         assert injection_context is not None
 
     def test_disabled_on_unwritable_persist_directory(
-        self, app_config: AppConfig, mock_client: OllamaClient
+        self, app_config: AppConfig, mock_client: OllamaClient, tmp_path: Path
     ) -> None:
         cfg = app_config.knowledge.model_copy(
-            update={"enabled": True, "persist_directory": Path("/proc/cannot_write/kb")}
+            update={
+                "enabled": True,
+                "persist_directory": _blocked_child_path(tmp_path, "knowledge-base"),
+            }
         )
         kb = KnowledgeBase(cfg, client=mock_client, embedding_model="nomic-embed-text")
         assert kb.enabled is False

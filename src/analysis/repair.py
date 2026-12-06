@@ -25,7 +25,7 @@ from pydantic import ValidationError
 from src.core.exceptions import JSONRepairError
 from src.core.models import AIAnalysisResult, Severity
 from src.utils.logger import get_logger
-from src.utils.security import strip_control_characters
+from src.utils.security import strip_control_characters, truncate
 
 logger = get_logger("analysis.repair")
 
@@ -135,6 +135,38 @@ def _coerce_to_schema_bounds(data: dict[str, Any]) -> dict[str, Any]:
     return coerced
 
 
+# `detailed_analysis` is capped by the schema; a degraded result must fit.
+_MAX_DETAIL_CHARS = 2000
+_MAX_REASON_CHARS = 300
+_MAX_PREVIEW_CHARS = 300
+_MAX_ERROR_DETAIL_CHARS = 1500
+
+
+def _flatten(text: str) -> str:
+    """One line, control characters removed."""
+    return " ".join(strip_control_characters(text).split())
+
+
+def _describe_failure(error: BaseException | None) -> str:
+    """One short line saying why a response was unusable. The full error text
+    (a pydantic dump runs to thousands of characters) stays in `details`."""
+    if isinstance(error, ValidationError):
+        missing: list[str] = []
+        invalid: list[str] = []
+        for item in error.errors():
+            field = str(item["loc"][0]) if item["loc"] else "?"
+            (missing if item["type"] == "missing" else invalid).append(field)
+        parts: list[str] = []
+        if missing:
+            parts.append("missing required field(s): " + ", ".join(dict.fromkeys(missing)))
+        if invalid:
+            parts.append("invalid field(s): " + ", ".join(dict.fromkeys(invalid)))
+        return "; ".join(parts) or "response did not match the expected schema"
+    if isinstance(error, json.JSONDecodeError):
+        return "response was not valid JSON"
+    return "response was not a JSON object"
+
+
 def repair_and_validate(raw_response: str) -> AIAnalysisResult:
     """Attempt to parse and validate `raw_response` as an `AIAnalysisResult`.
 
@@ -177,34 +209,39 @@ def repair_and_validate(raw_response: str) -> AIAnalysisResult:
             continue
 
     raise JSONRepairError(
-        "Could not repair AI response into valid JSON matching the schema.",
-        details={"error": str(last_error), "response_preview": raw_response[:200]},
+        f"AI response was not usable analysis JSON: {_describe_failure(last_error)}",
+        # Bounded and control-character free: details are appended to str(exc),
+        # which reaches logs and the terminal (see AILogAnalyzerError's docs).
+        details={
+            "error": truncate(strip_control_characters(str(last_error)), _MAX_ERROR_DETAIL_CHARS),
+            "response_preview": strip_control_characters(raw_response[:200]),
+        },
     )
 
 
 def build_degraded_result(*, reason: str, raw_response_preview: str = "") -> AIAnalysisResult:
-    """Construct a safe, always-valid fallback result when repair and the
-    caller's retry both fail.
+    """A schema-valid placeholder for an analysis that could not be completed.
 
-    Downstream reporting never has to special-case a "missing" analysis
-    this way — only a zero-confidence one that's honest about the
-    failure and tells the analyst to look at the entry manually.
+    Always valid by construction: both inputs are flattened, stripped of
+    control characters and truncated, and the assembled text is capped at the
+    schema's limit. (It once embedded the full failure reason unbounded, so a
+    real model's malformed output overflowed `detailed_analysis` and the
+    degraded path - whose whole purpose is to never fail the run - raised.)
     """
-    detail = f"Automated JSON repair failed: {strip_control_characters(reason)}."
+    detail = f"Automated JSON repair failed: {truncate(_flatten(reason), _MAX_REASON_CHARS)}."
     if raw_response_preview:
-        # Raw model output: not yet through _coerce_to_schema_bounds.
-        detail += f" Raw response preview: {strip_control_characters(raw_response_preview)[:300]}"
+        preview = truncate(_flatten(raw_response_preview), _MAX_PREVIEW_CHARS)
+        detail += f" Raw response preview: {preview}"
+    detail = truncate(detail, _MAX_DETAIL_CHARS)
+
     return AIAnalysisResult(
         severity=Severity.INFO,
         attack_type="Analysis Unavailable",
-        summary=(
-            "The AI model did not return a usable structured response for "
-            "this entry after repair and retry."
-        ),
+        summary="The AI model did not return a usable structured response for this entry.",
         detailed_analysis=detail,
-        attacker_behavior="Unknown - analysis could not be completed for this entry.",
+        attacker_behavior="Unknown - automated analysis could not be completed.",
         mitre_tactics=[],
-        recommendations=["Review this log entry manually; automated analysis was inconclusive."],
+        recommendations=["Review this log entry manually; AI analysis was unavailable."],
         confidence=0.0,
         requires_immediate_action=False,
     )

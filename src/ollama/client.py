@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -40,6 +41,36 @@ logger = get_logger("ollama.client")
 # variation — appropriate for security analysis regardless of which model
 # is selected. Callers may override via the `options` argument.
 DEFAULT_GENERATE_OPTIONS: dict[str, Any] = {"temperature": 0.2}
+
+
+@dataclass
+class GenerationStats:
+    """Token counts the server reports for one generation.
+
+    An out-parameter: pass an instance to `OllamaClient.generate` or
+    `generate_stream` and it is filled in when the response completes (for a
+    stream, from the final chunk). A field stays `None` if the server did not
+    report it - an older server, a prompt served from cache, or a stream cut
+    off before its final chunk.
+    """
+
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+def _token_count(value: object) -> int | None:
+    """A token count from an external server: a non-negative int, else None.
+    (`bool` is an `int` subclass in Python but is never a count.)"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _record_stats(stats: GenerationStats | None, payload: dict[str, Any]) -> None:
+    if stats is None:
+        return
+    stats.prompt_tokens = _token_count(payload.get("prompt_eval_count"))
+    stats.completion_tokens = _token_count(payload.get("eval_count"))
 
 
 class OllamaClient:
@@ -94,6 +125,7 @@ class OllamaClient:
         system: str | None = None,
         options: dict[str, Any] | None = None,
         response_format: str | dict[str, Any] | None = None,
+        stats: GenerationStats | None = None,
     ) -> str:
         """Generate a complete (non-streaming) response.
 
@@ -101,6 +133,7 @@ class OllamaClient:
             response_format: `"json"` for loose JSON-mode decoding, a JSON
                 Schema dict for strict structured-output decoding (newer
                 Ollama versions), or `None` for unconstrained text.
+            stats: If given, filled with the server-reported token counts.
 
         Raises:
             OllamaConnectionError, OllamaTimeoutError, OllamaServerError,
@@ -110,6 +143,7 @@ class OllamaClient:
             model, prompt, system, options, stream=False, response_format=response_format
         )
         data = await self._post_with_retries("/api/generate", payload)
+        _record_stats(stats, data)
         return str(data.get("response", ""))
 
     async def generate_stream(
@@ -120,11 +154,13 @@ class OllamaClient:
         system: str | None = None,
         options: dict[str, Any] | None = None,
         response_format: str | dict[str, Any] | None = None,
+        stats: GenerationStats | None = None,
     ) -> AsyncIterator[str]:
         """Generate a response as an async stream of text chunks.
 
         Each yielded item is an incremental text fragment; concatenate them
-        for the full response. Not retried automatically — streaming
+        for the full response. If `stats` is given it is filled from the
+        final (`done`) chunk. Not retried automatically — streaming
         responses may already be partially rendered to the user, so
         `src.ollama.streaming.consume_stream` handles graceful degradation
         on interruption instead of blindly retrying here.
@@ -150,6 +186,7 @@ class OllamaClient:
                     if text:
                         yield text
                     if chunk.get("done"):
+                        _record_stats(stats, chunk)
                         break
         except httpx.ConnectError as exc:
             raise OllamaConnectionError(f"Lost connection to Ollama at {self.base_url}") from exc
@@ -331,6 +368,13 @@ class OllamaClient:
         return payload
 
 
+def _string_list(value: object) -> list[str] | None:
+    """A list of strings from an external server, else None."""
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
+    return None
+
+
 def _normalize_tag(raw: dict[str, Any]) -> dict[str, Any]:
     """Map an `/api/tags` entry onto `ModelInfo` field names."""
     details = raw.get("details")
@@ -343,4 +387,5 @@ def _normalize_tag(raw: dict[str, Any]) -> dict[str, Any]:
         "family": details_dict.get("family"),
         "parameter_size": details_dict.get("parameter_size"),
         "quantization_level": details_dict.get("quantization_level"),
+        "capabilities": _string_list(raw.get("capabilities")),
     }

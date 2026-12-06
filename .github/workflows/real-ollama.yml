@@ -1,0 +1,67 @@
+name: Real Ollama
+
+# Runs the opt-in suite in tests/real_ollama against a REAL Ollama binary.
+# No model weights are downloaded: the suite generates tiny toy models
+# locally, so this only needs the Ollama release tarball.
+#
+# It runs on demand, and on pull requests that touch the code which talks to
+# Ollama. (The regular `Tests` workflow stays fast and Ollama-free.)
+on:
+  workflow_dispatch:
+    inputs:
+      ollama_version:
+        description: "Ollama release tag to test against"
+        required: false
+        default: "v0.40.1"
+  pull_request:
+    paths:
+      - "src/ollama/**"
+      - "src/knowledge/**"
+      - "src/analysis/**"
+      - "main.py"
+      - "tests/real_ollama/**"
+      - ".github/workflows/real-ollama.yml"
+
+permissions:
+  contents: read
+
+env:
+  OLLAMA_VERSION: ${{ inputs.ollama_version || 'v0.40.1' }}
+
+jobs:
+  real-ollama:
+    name: pytest -m real_ollama
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install Ollama (checksum-verified, CPU only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd
+          base="https://github.com/ollama/ollama/releases/download/${OLLAMA_VERSION}"
+          curl -fsSL -o ollama-linux-amd64.tar.zst "${base}/ollama-linux-amd64.tar.zst"
+          curl -fsSL -o sha256sum.txt "${base}/sha256sum.txt"
+          grep -F ' ./ollama-linux-amd64.tar.zst' sha256sum.txt | sha256sum -c -
+          # Skip the multi-gigabyte GPU runtimes; the suite runs on CPU.
+          sudo tar --zstd -xf ollama-linux-amd64.tar.zst -C /usr/local \
+            --exclude='lib/ollama/cuda_*' --exclude='lib/ollama/vulkan' \
+            --exclude='lib/ollama/rocm*' --exclude='lib/ollama/mlx*'
+          rm -f ollama-linux-amd64.tar.zst sha256sum.txt
+          ollama --version
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run the real-Ollama suite
+        run: pytest -m real_ollama --no-cov
